@@ -1,0 +1,158 @@
+import { z } from "zod";
+import { normalizeOrigin, type NormalizedOrigin } from "./domain-verify.js";
+
+export const DEFAULT_CLIENT_SECRET = "dev-client-secret-change-me";
+export const DEFAULT_APP_SUB_PEPPER = "dev-only-change-me-32-bytes-minimum!!";
+export const DEFAULT_ALLOWED_ORIGINS =
+  "http://localhost:3000,http://localhost:4000,http://localhost:5173";
+
+/**
+ * Parse a comma-separated origin allowlist into canonical normalized origins.
+ * Only http/https origins are valid for browser WebAuthn ceremonies.
+ */
+export function parseAllowedOrigins(raw: string): NormalizedOrigin[] {
+  const seen = new Set<string>();
+  const out: NormalizedOrigin[] = [];
+  for (const part of raw.split(",")) {
+    const value = part.trim();
+    if (!value) continue;
+    const normalized = normalizeOrigin(value);
+    if (normalized.protocol !== "http:" && normalized.protocol !== "https:") {
+      throw new Error(`allowed origin must use http or https: ${value}`);
+    }
+    if (!seen.has(normalized.origin)) {
+      seen.add(normalized.origin);
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+
+const envBoolean = (defaultValue: boolean) =>
+  z.preprocess(
+    (value) => {
+      if (typeof value === "boolean") return value;
+      if (typeof value === "string") {
+        const normalized = value.trim().toLowerCase();
+        if (["true", "1", "yes", "on"].includes(normalized)) return true;
+        if (["false", "0", "no", "off"].includes(normalized)) return false;
+      }
+      return value;
+    },
+    z.boolean(),
+  ).default(defaultValue);
+
+export const envSchema = z
+  .object({
+    NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
+    PORT: z.coerce.number().int().positive().default(3000),
+    TRUST_PROXY: envBoolean(false),
+    DATABASE_URL: z.string().min(1).default("./data/komisar.db"),
+    DB_POOL_MAX: z.coerce.number().int().min(1).max(100).default(10),
+
+    RP_ID: z.string().min(1).default("localhost"),
+    RP_ID_MODE: z.enum(["origin", "configured"]).default("origin"),
+    RP_NAME: z.string().min(1).default("Komisar"),
+    API_ORIGIN: z.url().default("http://localhost:3000"),
+    ALLOWED_ORIGINS: z.string().min(1).default(DEFAULT_ALLOWED_ORIGINS),
+    REGISTRATION_MODE: z.enum(["open", "invite", "closed"]).default("open"),
+    PASSWORD_AUTH_ENABLED: envBoolean(false),
+    EMAIL_AUTH_ENABLED: envBoolean(false),
+    PASSWORD_MIN_LENGTH: z.coerce.number().int().min(8).max(128).default(12),
+    EMAIL_VERIFICATION_TTL_SECONDS: z.coerce.number().int().min(60).max(86_400).default(900),
+
+    CLIENT_ID: z.string().min(1).default("default"),
+    CLIENT_SECRET: z.string().min(8).default(DEFAULT_CLIENT_SECRET),
+    APP_SUB_PEPPER: z.string().min(16).default(DEFAULT_APP_SUB_PEPPER),
+
+    EMAIL_PROVIDER: z.enum(["disabled", "console", "webhook"]).default("disabled"),
+    EMAIL_FROM: z.string().optional(),
+    EMAIL_WEBHOOK_URL: z.url().optional(),
+
+    LOG_LEVEL: z.enum(["debug", "info", "warn", "error"]).default("info"),
+  })
+  .superRefine((val, ctx) => {
+    const postgresUrl = /^postgres(?:ql)?:\/\//i.test(val.DATABASE_URL);
+    const otherUrlScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(val.DATABASE_URL);
+    if (!postgresUrl && otherUrlScheme) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["DATABASE_URL"],
+        message: "DATABASE_URL must be a SQLite path, file: URI, :memory:, postgres:// URL, or postgresql:// URL",
+      });
+    }
+
+    try {
+      if (parseAllowedOrigins(val.ALLOWED_ORIGINS).length === 0) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["ALLOWED_ORIGINS"],
+          message: "ALLOWED_ORIGINS must contain at least one valid origin",
+        });
+      }
+    } catch (err) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["ALLOWED_ORIGINS"],
+        message: err instanceof Error ? err.message : "invalid ALLOWED_ORIGINS",
+      });
+    }
+
+    if (val.EMAIL_PROVIDER === "webhook" && !val.EMAIL_WEBHOOK_URL) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["EMAIL_WEBHOOK_URL"],
+        message: "EMAIL_WEBHOOK_URL is required when EMAIL_PROVIDER=webhook",
+      });
+    }
+
+    if (val.NODE_ENV === "production") {
+      if (val.EMAIL_AUTH_ENABLED && val.EMAIL_PROVIDER === "disabled") {
+        ctx.addIssue({
+          code: "custom",
+          path: ["EMAIL_PROVIDER"],
+          message: "EMAIL_PROVIDER must not be disabled when EMAIL_AUTH_ENABLED=true in production",
+        });
+      }
+      if (val.CLIENT_SECRET === DEFAULT_CLIENT_SECRET || val.CLIENT_SECRET.length < 16) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["CLIENT_SECRET"],
+          message: "CLIENT_SECRET must be changed from the development default and be at least 16 characters in production",
+        });
+      }
+      if (val.APP_SUB_PEPPER === DEFAULT_APP_SUB_PEPPER || val.APP_SUB_PEPPER.length < 24) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["APP_SUB_PEPPER"],
+          message: "APP_SUB_PEPPER must be changed from the development default and be at least 24 characters in production",
+        });
+      }
+    }
+  });
+
+export type Env = z.infer<typeof envSchema>;
+
+/** Return true when `originUrl`'s canonical origin is exactly allowlisted. */
+export function isOriginAllowed(
+  env: Pick<Env, "ALLOWED_ORIGINS">,
+  originUrl: string,
+): boolean {
+  try {
+    const candidate = normalizeOrigin(originUrl).origin;
+    return parseAllowedOrigins(env.ALLOWED_ORIGINS).some((o) => o.origin === candidate);
+  } catch {
+    return false;
+  }
+}
+
+export function loadEnv(overrides: Partial<Record<keyof Env, unknown>> = {}): Env {
+  const parsed = envSchema.safeParse({ ...process.env, ...overrides });
+  if (!parsed.success) {
+    const issues = parsed.error.issues
+      .map((i) => `  ${i.path.join(".")}: ${i.message}`)
+      .join("\n");
+    throw new Error(`Invalid environment:\n${issues}`);
+  }
+  return parsed.data;
+}

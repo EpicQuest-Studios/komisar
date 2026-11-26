@@ -1,0 +1,411 @@
+# Komisar
+
+**Apache-2.0, single-tenant, API-first authentication service.** Komisar provides inline WebAuthn passkeys, optional username/email + password authentication, passwordless verified-email OTP login, combined multi-method accounts, RBAC roles and groups, keyset-paginated operator inventory and audit, Prometheus metrics, and the `komisarctl` Go TUI/CLI. It runs on Node.js 26+ with zero-config embedded SQLite by default, or as stateless multi-pod replicas on shared PostgreSQL 18 — with no Redis, worker fleet, hosted redirect pages, broker cookies, or multi-tenant control plane.
+
+- **Multi-method and hybrid authentication.** Supports **WebAuthn passkeys**, **username / verified-email + password (`scrypt`)**, **passwordless verified-email OTP login**, **email verification**, and **10 single-use recovery codes**. Accounts can start with passkeys or passwords, cross-enroll either factor later, and sign in with **a passkey, a password, or a verified email code** under the same pairwise `sub`.
+- **Origin-native, API-first flows.** Ceremonies and auth endpoints run directly on your relying-party origin (`RP_ID_MODE=origin` by default, or `configured` for parent-domain `*.example.com` SaaS subdomains) with no hosted `/authorize` redirects or broker cookies.
+- **Registration & invite gating.** `REGISTRATION_MODE=open|invite|closed` gates new-user registration for both passkey and password flows; invite mode uses atomically consumed single-use `pki_…` tokens.
+- **RBAC roles, groups, and `komisarctl`.** Canonical roles and groups with group-to-role inheritance, effective `roles` + `groups` claims in `id_token`, keyset-paginated `/v1/users`, `/v1/roles`, `/v1/groups`, `/v1/invites`, `/v1/audit`, `/v1/stats`, and the `komisarctl` operator TUI/CLI.
+- **Scales with you.** One SQLite file for a single node, or stateless replicas on shared PostgreSQL 18 (`postgres://`, `DB_POOL_MAX`, advisory-lock JWKS/janitor coordination, shared rate-limit counters). Same API, same schema semantics, both backends.
+- **Apache-2.0.** No usage limits, no hosted control plane, no proprietary tiers.
+
+Komisar is a **headless backend authentication service** for one relying-party client (`CLIENT_ID`/`CLIENT_SECRET`) per deployment: passkeys and zero-PII accounts work out of the box, while `PASSWORD_AUTH_ENABLED` and `EMAIL_AUTH_ENABLED` opt into full username, email, password, and passwordless email OTP workflows alongside passkeys.
+
+## Contents
+
+- [Five-minute Docker Compose quickstart](#five-minute-docker-compose-quickstart-sqlite-single-node)
+- [Multi-pod PostgreSQL example](#multi-pod-postgresql-example)
+- [Kubernetes example](#kubernetes-example)
+- [Local development](#local-development)
+- [Integrating your frontend](#integrating-your-frontend)
+- [Backend token exchange](#backend-token-exchange)
+- [Optional username, email, password, and email OTP accounts](#optional-username-email-password-and-email-otp-accounts)
+- [Registration modes and invites](#registration-modes-and-invites)
+- [RBAC roles, groups, and `komisarctl`](#rbac-roles-groups-and-komisarctl)
+- [Credential lifecycle](#credential-lifecycle)
+- [Configuration](#configuration)
+- [HTTP surface](#http-surface)
+- [Email delivery and verification](#email-delivery-and-verification)
+- [Security notes](#security-notes)
+
+- License: [Apache-2.0](LICENSE)
+- Runtime: Node.js 26+
+- Database: embedded SQLite file by default (`:memory:` supported for tests); shared PostgreSQL 18 for multi-pod deployments
+- Browser integration: inline-only `<komisar-login>` Web Component
+- Backend integration: one-time authorization code + PKCE S256 -> ES256 `id_token`
+
+## Five-minute Docker Compose quickstart (SQLite, single node)
+
+```bash
+docker compose -f infra/docker/docker-compose.yml up --build
+```
+
+The API is now at <http://localhost:3000>. Useful checks:
+
+```bash
+curl http://localhost:3000/healthz
+curl http://localhost:3000/.well-known/openid-configuration
+curl http://localhost:3000/.well-known/jwks.json
+```
+
+SQLite lives in the `komisar_data` volume at `/data/komisar.db`. The default compose file uses development credentials so it starts locally; **never use those values in production** — production startup rejects them.
+
+
+## Multi-pod PostgreSQL example
+
+The default Compose file is intentionally single-node and zero-config. To exercise two stateless API replicas sharing PostgreSQL behind a local ingress:
+
+```bash
+docker compose -f infra/docker/docker-compose.multipod.yml up --build
+```
+
+The ingress is at <http://localhost:9080>. Both replicas use the same `DATABASE_URL`, converge on one active JWKS signing key, share fixed-window rate-limit counters, and use PostgreSQL advisory locks so schema bootstrap and janitor cleanup are safe during simultaneous pod starts. This example uses development credentials and is not a production secret model.
+
+## Kubernetes example
+
+[infra/kubernetes](infra/kubernetes) contains a Kustomize-based development example mirroring the multi-pod Compose topology: one PostgreSQL 18 StatefulSet, two stateless API replicas, readiness/liveness probes, and a ClusterIP service. PostgreSQL is used because embedded SQLite is a single-node backend rather than a shared multi-replica database. See [infra/kubernetes/README.md](infra/kubernetes/README.md) for local-cluster commands, image loading, port-forwarding, and the production caveats around ingress, TLS, secrets, and highly available PostgreSQL.
+
+## Local development
+
+```bash
+pnpm install
+pnpm dev
+```
+
+The API starts with built-in development defaults. To customize it, copy [.env.example](.env.example) to `apps/api/.env` first; `apps/api/.env` is optional, gitignored, and loaded automatically when present.
+
+Turbo starts the API on `:3000` and the demo relying party on `:4000`. Open the demo at <http://localhost:4000> and register a passkey. The demo defaults to:
+
+```text
+CLIENT_ID=default
+CLIENT_SECRET=dev-client-secret-change-me
+```
+
+Verification commands:
+
+```bash
+pnpm build
+pnpm typecheck
+pnpm lint
+pnpm test
+```
+
+API tests run entirely against in-memory SQLite by default. Set `TEST_POSTGRES_URL` to a disposable PostgreSQL database to additionally enable the PostgreSQL integration test.
+
+## Integrating your frontend
+
+Serve the element bundle from the authentication service and place the component on your site:
+
+```html
+<script type="module" src="http://localhost:3000/v1/elements.js"></script>
+<komisar-login
+  api-url="http://localhost:3000"
+  client-id="default"
+  redirect-uri="http://localhost:4000/callback">
+</komisar-login>
+```
+
+Inline mode is intrinsic and default: registration, sign-in, and recovery all run WebAuthn directly on your relying-party origin (`rpId = redirect_uri` hostname). There is no hosted `/authorize` page and no broker session cookie.
+
+When `REGISTRATION_MODE=invite`, pass the RP-minted token with the `invite-token` attribute (or let the element reveal its invite input after an `invite_required` response):
+
+```html
+<komisar-login invite-token="pki_..." ...></komisar-login>
+```
+
+By default the element is unbranded. To display the optional attribution badge, add `show-badge`:
+
+```html
+<komisar-login show-badge ...></komisar-login>
+```
+
+Headless exports are available from the same module:
+
+```ts
+import {
+  signInInline,
+  registerInline,
+  recoverInline,
+  addCredentialInline,
+  consumePending,
+} from "http://localhost:3000/v1/elements.js";
+```
+
+A successful ceremony produces `{ code, codeVerifier, state, nonce, redirect }`. Registration/recovery also returns ten single-use `pkr-…` recovery codes exactly once. Invite-gated registration accepts the token as `inviteToken`:
+
+```ts
+await registerInline({
+  apiUrl: "http://localhost:3000",
+  clientId: "default",
+  redirectUri: "http://localhost:4000/callback",
+  inviteToken: "pki_...",
+});
+```
+
+### Adding another passkey (multi-device)
+
+An already-enrolled user can add passkeys on other devices without recovery codes — they prove an existing passkey, then create the new one, all inline:
+
+```ts
+await addCredentialInline({
+  apiUrl: "http://localhost:3000",
+  clientId: "default",
+  redirectUri: "http://localhost:4000/callback",
+  deviceName: "Work laptop", // optional label stored on the credential
+});
+```
+
+The result is the usual `{ code, … }` so the ceremony doubles as a fresh sign-in on the same pairwise `sub`.
+
+## Backend token exchange
+
+Exchange the one-time code server-side:
+
+```ts
+const tokenResponse = await fetch("http://localhost:3000/v1/token", {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({
+    grant_type: "authorization_code",
+    code,
+    client_id: process.env.KOMISAR_CLIENT_ID,
+    client_secret: process.env.KOMISAR_CLIENT_SECRET,
+    redirect_uri: "http://localhost:4000/callback",
+    code_verifier: codeVerifier,
+  }),
+});
+const { id_token } = await tokenResponse.json();
+```
+
+Verify the token with `/.well-known/jwks.json`, issuer `API_ORIGIN`, audience `CLIENT_ID`, algorithm `ES256`. The subject is a pairwise HMAC-derived `sub`; it is stable for this service/client pair and unlinkable across other deployments. If the local user row has an email address, the token can include `email` and `email_verified`; users with a username emit `preferred_username`. Users with RBAC assignments emit non-empty `roles` (the sorted, deduplicated union of direct roles and roles inherited through groups) and `groups` (direct memberships); empty arrays are omitted. Password-issued tokens carry `acr=urn:komisar:acr:password` and `amr=["pwd"]`, email-OTP tokens carry `acr=urn:komisar:acr:email` and `amr=["otp"]`, while passkey-issued tokens retain the passkey ACR/AMR.
+
+Optional transaction/delegation claims: pass `action_context` at ceremony init and its base64url SHA-256 comes back as `ctx_hash` (bind a payment/action payload to the assertion); pass `actor` and it is minted as `act.sub` (RFC 8693-style delegation).
+
+`POST /v1/token` accepts JSON or form encoding, with the secret in the body or HTTP Basic auth. `DELETE /v1/users/:sub` performs authenticated relying-party-driven GDPR erasure.
+
+## Optional username, email, password, and email OTP accounts
+
+Password and email support are disabled by default. Enable them deliberately:
+
+```bash
+PASSWORD_AUTH_ENABLED=true
+EMAIL_AUTH_ENABLED=true
+EMAIL_PROVIDER=webhook
+EMAIL_WEBHOOK_URL=https://mailer.example.com/hook
+PASSWORD_MIN_LENGTH=12
+EMAIL_VERIFICATION_TTL_SECONDS=900
+```
+
+`POST /v1/inline/password/register` requires a username or email plus password and honors `REGISTRATION_MODE` (including atomic invite consumption). It returns the same inline authorization-code shape as passkey ceremonies; exchange that code at `/v1/token`. Usernames are normalized lowercase and unique. Email is stored on the user only after verification, so unverified email can never sign in or silently link identities.
+
+`POST /v1/inline/password/login` resolves a username or a **verified** email. Unknown users, unverified email, inactive accounts, and wrong passwords all return generic `401 invalid_credentials`; dummy scrypt work is performed on missing credentials to reduce enumeration timing. `POST /v1/inline/password/reset/start` always returns 202 and sends a one-time `prt_…` email token only when an active verified-email account exists; `/reset/confirm` atomically consumes it.
+
+Passwordless email login uses the same verified-email trust boundary. `POST /v1/inline/email/login/start` accepts `{ email, redirect_uri, code_challenge, state?, nonce? }`, validates the allowlisted redirect/Origin pair, rate-limits by IP and normalized email hash, and always returns `202 { "ok": true }` for well-formed requests. A one-time `eml_…` code is dispatched only when an active user already has that **verified** email. `POST /v1/inline/email/login/confirm` consumes that code atomically and returns the usual authorization-code payload; exchange it at `/v1/token` with the same `code_verifier`. The resulting ES256 token uses `acr=urn:komisar:acr:email`, `amr=["otp"]`, and the account's unchanged pairwise `sub`.
+
+Combined accounts are supported in both directions:
+
+- passkey-first users call `POST /v1/inline/password/set` with a recent bearer `id_token` or RP client credentials plus `sub`, optionally setting a username;
+- password-first users call `/v1/inline/credentials/add/options` with `Authorization: Bearer <id_token>` (or pass `idToken` to `addCredentialInline`), then verify the new WebAuthn attestation at `/verify` without first asserting a passkey.
+
+All sign-in methods resolve to the same pairwise `sub`; token `acr`/`amr` still distinguish which method was used. The RP credential-delete endpoint permits deleting the final passkey only when a password credential remains; otherwise it still returns `409 last_credential`.
+
+## Registration modes and invites
+
+`REGISTRATION_MODE` defaults to `open`, preserving the zero-configuration behavior. `closed` rejects new-user registration with `403 registration_closed` but does not gate sign-in, recovery, or adding another passkey to an existing account. `invite` requires a single-use `pki_…` token at `/v1/inline/register/options`; missing tokens return `403 invite_required`, while invalid, expired, revoked, or already-used tokens return `403 invalid_invite`.
+
+Invite administration uses the same RP `CLIENT_ID`/`CLIENT_SECRET` authentication as the other server-to-server endpoints:
+
+```bash
+# Mint an invite (raw token returned once; only its SHA-256 hash is stored)
+curl -u "default:$CLIENT_SECRET" \
+  -H "content-type: application/json" \
+  -d '{"label":"launch cohort","expires_in_seconds":86400}' \
+  http://localhost:3000/v1/invites
+# → { "inviteId": "…", "inviteToken": "pki_…", "expiresAt": … }
+
+# List safe metadata (never raw tokens or hashes); optional limit/cursor/sort/order/status
+curl -u "default:$CLIENT_SECRET" \
+  "http://localhost:3000/v1/invites?limit=50&status=active&sort=expires_at&order=asc"
+
+# Revoke an unused invite
+curl -u "default:$CLIENT_SECRET" -X DELETE \
+  http://localhost:3000/v1/invites/INVITE_ID
+```
+
+The invite is not consumed at options time. It is consumed atomically in the same database transaction that completes `/v1/inline/register/verify`, so concurrent registration attempts on both SQLite and multi-pod PostgreSQL can produce only one successful user enrollment per token. Expired and old consumed invites are removed by the janitor.
+
+## RBAC roles, groups, and `komisarctl`
+
+Roles represent capabilities (`admin`, `billing:read`); groups represent teams or organizational units (`engineering`, `finance`). Users can have direct roles and direct group memberships, and groups can hold roles. A user's effective roles are the sorted, deduplicated union of direct roles and roles inherited through every group membership. Role and group names are canonical lowercase slugs matching `^[a-z0-9][a-z0-9_.:-]{0,63}$`.
+
+All RBAC endpoints use the same RP `CLIENT_ID`/`CLIENT_SECRET` authentication as invites and credential management. `GET /v1/users/resolve?identifier=…` resolves a pairwise sub, username, or **verified** email to `{ sub, username, email, emailVerified }`; unverified email is never accepted for identity linking. Mutations are audited, assignments are idempotent, and deleting users, roles, or groups cascades the corresponding assignment rows.
+
+Management inventory endpoints use deterministic keyset pagination rather than offsets. Pass `limit` (1-500, default 100) and the returned `nextCursor` unchanged with the same filters to walk pages without gaps or duplicates. Sorting is allowlisted per resource (`created_at`/`username`/`email` for users, `name`/`created_at` for roles and groups, `created_at`/`expires_at` for invites), with an immutable id tie-breaker on both SQLite and PostgreSQL. `GET /v1/users` returns safe pairwise descriptors with `hasPassword` and `passkeyCount` but never internal ids or password hashes; `GET /v1/audit` filters operational events by exact `action`/`actor`/`target` and inclusive epoch-ms `from`/`to`; `GET /v1/stats` returns JSON table counts. Invalid sort values, query parameters, and cursors return 400.
+
+### Interactive operator TUI + scriptable CLI
+
+`komisarctl` in `apps/cli` is a Go 1.26 binary built with Bubble Tea v2 and Lip Gloss v2. It talks only to the HTTP API — it works the same against single-node SQLite and multi-pod PostgreSQL without direct database access. Build it with `pnpm -F @komisar/cli build` (writes `apps/cli/dist/komisarctl`) or `go install ./apps/cli/cmd/komisarctl`. Running `komisarctl` with no arguments in a terminal opens the full-screen TUI; `komisarctl tui` is the explicit alias. In a pipe or other non-TTY, no-argument invocation prints help for automation.
+
+TUI views:
+
+1. **Tenant Overview** — `/healthz`, `/readyz`, `/v1/stats`, OIDC discovery, public JWKS, and Prometheus reachability.
+2. **Users** — keyset-pagination, `/` query filter, `s`/`o` sort/order, and an Enter inspector for passkeys, effective/direct roles, groups, password setup, credential revocation, and confirmed GDPR erasure.
+3. **Roles** — list, create, and confirmed delete.
+4. **Groups** — list, create, confirmed delete, and attach/detach group roles.
+5. **Invites** — status filter, mint invites, copy the once-shown `pki_…` token, and confirmed revoke.
+6. **Audit Log** — exact action/actor/target filters, pagination, ordering, and event detail.
+
+Shared keys: `1`-`6`/`tab` switch views, `j`/`k` or arrows move, `n`/`b` walk keyset pages, `r` refresh, `p` switch profile, `?` help, and `q`/`ctrl+c` quit. Destructive actions always use a confirmation modal.
+
+### Profiles and configuration
+
+Profiles live at `$XDG_CONFIG_HOME/komisarctl/config.json` (fallback `~/.config/komisarctl/config.json`) and are written atomically with `0600` permissions. A profile contains `url`, `clientId`, normally `clientSecretEnv` rather than plaintext secret material, optional explicit local-development `clientSecret`, `theme`, and `defaultLimit`:
+
+```bash
+komisarctl config init --name local --url http://localhost:3000 --client-id default --client-secret-env KOMISAR_CLIENT_SECRET
+export KOMISAR_CLIENT_SECRET="$CLIENT_SECRET"
+
+komisarctl config list
+komisarctl config show
+komisarctl config use local
+komisarctl config set profile.local.defaultLimit 100
+```
+
+Effective configuration precedence is **CLI flags** (`--profile`, `--url`, `--client-id`, `--client-secret`) > **environment** (`KOMISAR_*`, plus generic `CLIENT_ID`/`CLIENT_SECRET` fallbacks) > **active profile** > **defaults** (`http://localhost:3000`, dark theme, limit 50). Secrets are transported as HTTP Basic credentials and are never printed in CLI output, TUI screens, or error messages; config display shows only `env:NAME` or `stored:••••`.
+
+### CLI commands for automation
+
+Every non-interactive command accepts `--profile`, `--json`, and the global connection flags:
+
+```bash
+# System, discovery, keys, and metrics
+komisarctl status
+komisarctl discovery
+komisarctl jwks
+komisarctl metrics        # raw Prometheus text; use --json to wrap it in JSON
+komisarctl stats          # authenticated /v1/stats JSON summary
+
+# Users, credentials, passwords, and GDPR erasure
+komisarctl users list --limit 50 --sort created_at --order desc --status active --q alice
+komisarctl users resolve alice
+komisarctl users credentials alice
+komisarctl users revoke-credential alice CREDENTIAL_ID
+komisarctl users set-password alice --username alice --password "$NEW_PASSWORD"
+komisarctl users erase alice
+
+# Roles and groups
+komisarctl roles list --q billing --limit 25
+komisarctl roles create admin --description "Administrators"
+komisarctl roles assign admin alice
+komisarctl roles revoke admin alice
+komisarctl roles user alice
+komisarctl roles delete admin
+
+komisarctl groups list --sort name --order asc
+komisarctl groups create engineering
+komisarctl groups roles engineering
+komisarctl groups add-role engineering admin
+komisarctl groups remove-role engineering admin
+komisarctl groups add-user engineering alice
+komisarctl groups remove-user engineering alice
+komisarctl groups user alice
+komisarctl groups delete engineering
+
+# Invites and audit
+komisarctl invites create --label "launch cohort" --expires-in 86400
+komisarctl invites list --status active --order asc
+komisarctl invites revoke INVITE_ID
+komisarctl audit list --action role.created --actor rp:default --target role:admin --from 1700000000000 --to 1700001000000 --order desc
+```
+
+User arguments may be a pairwise sub, username, or verified email. The Go client covers the complete operator/RP-management surface: health, readiness, OIDC discovery, public JWKS, Prometheus metrics, stats, paginated users, user resolution, credential list/revoke, RP-authenticated password set, GDPR erasure, all role/group/user assignment endpoints, invites, and audit search.
+
+## Credential lifecycle
+
+**Recovery is destructive by default.** `/v1/inline/recover/verify` revokes every pre-existing credential when minting the replacement passkey and rotating the 10 recovery codes — a lost/stolen passkey cannot sign in after recovery. Pass `revoke_existing: false` at the options step to opt out (or prefer `addCredentialInline`, which never revokes and never touches recovery codes).
+
+Server-to-server credential management uses the same `CLIENT_ID`/`CLIENT_SECRET` pair (HTTP Basic or body credentials), like `DELETE /v1/users/:sub`:
+
+```bash
+# List a user's passkeys (safe metadata only — never key material)
+curl -u "default:$CLIENT_SECRET" http://localhost:3000/v1/users/SUB/credentials
+# → { "sub": "…", "credentials": [{ "credentialId", "deviceName", "transports",
+#      "aaguid", "backupEligible", "backupState", "createdAt", "lastUsedAt" }] }
+
+# Revoke one credential
+curl -u "default:$CLIENT_SECRET" -X DELETE \
+  http://localhost:3000/v1/users/SUB/credentials/CREDENTIAL_ID
+# → { "ok": true, "remainingCredentials": 1 }
+```
+
+The final passkey cannot be revoked through this endpoint unless the user still has a password credential; when it is the only sign-in method the endpoint returns `409 last_credential`. Removing all sign-in methods is an erasure decision and belongs to `DELETE /v1/users/:sub`. Timestamps are epoch milliseconds.
+
+## Configuration
+
+See [.env.example](.env.example). Important values:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `NODE_ENV` | `development` | Node environment; `production` rejects development secrets |
+| `PORT` | `3000` | API listen port |
+| `TRUST_PROXY` | `false` | trust `X-Real-IP` / `X-Forwarded-For` from a reverse proxy for rate limiting and audit logs |
+| `DATABASE_URL` | `./data/komisar.db` | SQLite path, `file:` URI, `:memory:`, or `postgres://` / `postgresql://` URL |
+| `DB_POOL_MAX` | `10` | PostgreSQL pool size per pod (1-100; unused for SQLite) |
+| `RP_ID` | `localhost` | configured-mode WebAuthn relying-party ID / parent domain |
+| `RP_ID_MODE` | `origin` | `origin` derives rpId from `redirect_uri`; `configured` validates against `RP_ID` |
+| `RP_NAME` | `Komisar` | relying-party display name in WebAuthn registration options |
+| `API_ORIGIN` | `http://localhost:3000` | JWT issuer and public API origin |
+| `ALLOWED_ORIGINS` | `http://localhost:3000,http://localhost:4000,http://localhost:5173` | exact comma-separated relying-party origins |
+| `REGISTRATION_MODE` | `open` | `open`, `invite`, or `closed` new-user registration policy |
+| `PASSWORD_AUTH_ENABLED` | `false` | opt-in username/email password register/login/set/reset endpoints |
+| `EMAIL_AUTH_ENABLED` | `false` | opt-in email verification and passwordless email OTP login endpoints |
+| `PASSWORD_MIN_LENGTH` | `12` | password length policy, 8-128 characters |
+| `EMAIL_VERIFICATION_TTL_SECONDS` | `900` | email verification/reset/login token lifetime, 60-86400 seconds |
+| `CLIENT_ID` | `default` | single relying-party client id |
+| `CLIENT_SECRET` | `dev-client-secret-change-me` | single relying-party client secret; change before production |
+| `APP_SUB_PEPPER` | `dev-only-change-me-32-bytes-minimum!!` | pairwise-subject pepper and JWKS key-encryption secret |
+| `EMAIL_PROVIDER` | `disabled` | `disabled`, `console`, or `webhook` |
+| `EMAIL_FROM` | unset | optional sender identity included in provider payloads |
+| `EMAIL_WEBHOOK_URL` | unset | required when `EMAIL_PROVIDER=webhook` |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error` |
+
+The JWKS ES256 keypair is generated automatically on first boot. The private JWK is envelope-encrypted at rest with a key derived from `APP_SUB_PEPPER`; public keys are served from `/.well-known/jwks.json`.
+
+## HTTP surface
+
+Primary endpoints:
+
+- `POST /v1/inline/auth/options` / `POST /v1/inline/auth/verify`
+- `POST /v1/inline/register/options` / `POST /v1/inline/register/verify`
+- `POST /v1/inline/recover/options` / `POST /v1/inline/recover/verify`
+- `POST /v1/inline/credentials/add/options` / `POST /v1/inline/credentials/add/verify`
+- `POST /v1/inline/password/register`, `/login`, `/set`, `/reset/start`, `/reset/confirm` when enabled
+- `POST /v1/inline/email/verify/start` / `POST /v1/inline/email/verify/confirm` when enabled
+- `POST /v1/inline/email/login/start` / `POST /v1/inline/email/login/confirm` when enabled
+- `POST /v1/token`
+- `POST /v1/invites`, `GET /v1/invites`, `DELETE /v1/invites/:inviteId`
+- `POST /v1/roles`, `GET /v1/roles`, `DELETE /v1/roles/:name`
+- `POST /v1/groups`, `GET /v1/groups`, `DELETE /v1/groups/:name`, `GET/PUT/DELETE /v1/groups/:name/roles…`
+- `GET /v1/users`, `GET /v1/audit`, `GET /v1/stats`
+- `GET/PUT/DELETE /v1/users/:sub/roles…`, `GET/PUT/DELETE /v1/users/:sub/groups…`, `GET /v1/users/resolve`
+- `GET /v1/users/:sub/credentials`, `DELETE /v1/users/:sub/credentials/:credentialId`
+- `DELETE /v1/users/:sub`
+- `GET /.well-known/openid-configuration`
+- `GET /.well-known/jwks.json`
+- `GET /v1/elements.js`, `/openapi.yaml`, `/llms.txt`, `/llms-full.txt`
+- `GET /healthz`, `/readyz`, `/metrics`
+
+The authoritative machine-readable contract is [openapi/openapi.yaml](openapi/openapi.yaml).
+
+## Email delivery and verification
+
+`apps/api/src/lib/email.ts` defines `EmailProvider` with `sendOtp` and `sendRecoveryNotice`, plus disabled, console, and generic webhook implementations. The schema contains `email_verifications`, and users carry optional `email` / `email_verified_at` fields. With `EMAIL_AUTH_ENABLED=true`, verification, reset, and passwordless-login challenges are one-time, hashed at rest, purpose-scoped (`verify_email`, `password_reset`, `email_login`), and delivered through the configured provider. The console provider emits redacted delivery events for local adapter testing and never discloses OTPs or tokens; the webhook provider posts the complete delivery payload to your trusted endpoint. Unverified email is never used for identity linking, password login, or email OTP login; verified-email ownership conflicts return 409.
+
+## Security notes
+
+- Change `CLIENT_SECRET` and `APP_SUB_PEPPER` before production. Startup validation rejects development defaults in production.
+- `ALLOWED_ORIGINS` is exact-origin matching. Browser `Origin` must match the `redirect_uri` origin.
+- PKCE S256 is mandatory; authorization codes are single-use and expire quickly.
+- Inline ceremony completion requires the opaque `bindToken` returned by the options call.
+- Rotate `APP_SUB_PEPPER` only with a migration plan: it changes pairwise subjects and prevents decryption of existing private JWKS keys.
+- The service is single-tenant by design. Use one deployment per relying-party application: SQLite for a single pod, PostgreSQL when scaling horizontally across multiple pods.

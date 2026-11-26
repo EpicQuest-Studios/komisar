@@ -1,0 +1,30 @@
+{
+  "name": "@komisar/contracts",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Komisar API contracts and validation schemas",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/EpicQuest-Studios/komisar.git",
+    "directory": "packages/contracts"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.0"
+  }
+}

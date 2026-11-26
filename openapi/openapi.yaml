@@ -1,0 +1,1606 @@
+openapi: 3.1.0
+info:
+  title: Komisar authentication API
+  version: 0.1.0
+  description: >
+    Open-source out-of-the-box single-tenant passkey authentication service.
+    SQLite is the zero-config single-node default; PostgreSQL supports horizontally
+    scaled multi-pod deployments. Browser WebAuthn ceremonies run inline on the
+    relying-party origin; there is intentionally no hosted /authorize redirect page
+    or broker cookie ceremony. Successful inline login, registration, recovery,
+    credential-add, or enabled password/email authentication mints a one-time authorization
+    code which the relying-party backend exchanges at /v1/token for a 120-second ES256
+    id_token verified against /.well-known/jwks.json. Existing users can enroll additional
+    passkeys via the passkey-gated /v1/inline/credentials/add/* ceremony, and
+    the RP backend can list and revoke credentials server-to-server. New-user
+    registration can be open, invite-gated, or closed with REGISTRATION_MODE;
+    single-use registration invites are minted, listed, and revoked through the
+    RP-authenticated /v1/invites surface. RP-authenticated RBAC endpoints manage
+    canonical roles, groups, direct assignments, and group-to-role inheritance;
+    effective roles and group memberships are minted as non-empty id_token claims,
+    and the HTTP-only komisarctl operator CLI consumes this same API surface.
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0.txt
+servers:
+  - url: http://localhost:3000
+    description: local service
+tags:
+  - name: relying-party
+    description: integration surface used by the single relying-party application
+  - name: operations
+    description: health, discovery, static integration assets, and metrics
+paths:
+  /v1/inline/auth/options:
+    post:
+      tags: [relying-party]
+      summary: create inline passkey authentication options
+      description: >
+        Browser-callable endpoint. The redirect_uri origin must be present in
+        ALLOWED_ORIGINS and, when an Origin header is present, must exactly
+        match it. WebAuthn rpId is the redirect_uri hostname in the default
+        RP_ID_MODE=origin; with RP_ID_MODE=configured it is RP_ID and the
+        redirect_uri host must be RP_ID or one of its subdomains.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/InlineInit' }
+      responses:
+        '200': { $ref: '#/components/responses/InlineOptions' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/inline/auth/verify:
+    post:
+      tags: [relying-party]
+      summary: verify an inline passkey assertion and mint an authorization code
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/InlineVerify' }
+      responses:
+        '200': { $ref: '#/components/responses/InlineComplete' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '410': { $ref: '#/components/responses/Expired' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/inline/register/options:
+    post:
+      tags: [relying-party]
+      summary: create inline passkey registration options
+      description: >
+        Behavior depends on REGISTRATION_MODE. In open mode any allowlisted
+        origin may register. In closed mode this endpoint and registration
+        verify return 403 registration_closed. In invite mode a valid
+        single-use invite_token is required; missing tokens return 403
+        invite_required and invalid, expired, revoked, or consumed tokens
+        return 403 invalid_invite. The invite is consumed atomically only
+        when the registration verify transaction succeeds.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/InlineInit' }
+      responses:
+        '201': { $ref: '#/components/responses/InlineOptions' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/inline/register/verify:
+    post:
+      tags: [relying-party]
+      summary: verify inline registration, mint ten recovery codes and an authorization code
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/InlineVerify' }
+      responses:
+        '201': { $ref: '#/components/responses/InlineRegisterComplete' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '410': { $ref: '#/components/responses/Expired' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/inline/recover/options:
+    post:
+      tags: [relying-party]
+      summary: validate a recovery code and create replacement-passkey options
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/InlineRecoverInit' }
+      responses:
+        '201': { $ref: '#/components/responses/InlineOptions' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/inline/recover/verify:
+    post:
+      tags: [relying-party]
+      summary: verify replacement passkey, consume/rotate recovery codes, and mint an authorization code
+      description: >
+        By default every pre-existing credential on the account is revoked at
+        recovery time (revoke_existing=true), so a lost or stolen passkey can
+        no longer sign in once recovery completes. Pass revoke_existing=false
+        at the options step only when recovery is intentionally being used to
+        keep the account's other authenticators; the dedicated
+        /v1/inline/credentials/add/* flow is the safer way to enroll an
+        additional passkey.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/InlineVerify' }
+      responses:
+        '200': { $ref: '#/components/responses/InlineRegisterComplete' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '410': { $ref: '#/components/responses/Expired' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/inline/credentials/add/options:
+    post:
+      tags: [relying-party]
+      summary: start a passkey-gated "add another passkey" ceremony for an existing user
+      description: >
+        Browser-callable endpoint. An already-enrolled user proves possession
+        of an existing passkey (assert phase), then creates the additional
+        passkey on the same pairwise sub (create phase) — no recovery code is
+        required and recovery codes are not rotated. The ceremony state is one
+        server-side request driven through the two verify phases below; the
+        optional device_name is stored on the new credential. When
+        PASSWORD_AUTH_ENABLED is enabled, Authorization: Bearer <recent id_token>
+        from a password-issued token instead returns phase-2 registration options
+        immediately (the response includes stage=create) for the same user account.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/InlineInit' }
+      responses:
+        '201': { $ref: '#/components/responses/InlineOptions' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/inline/credentials/add/verify:
+    post:
+      tags: [relying-party]
+      summary: two-phase credential-add verification (assertion proof, then new attestation)
+      description: >
+        Phase 1 (assert): submit a WebAuthn assertion JSON made with an already
+        enrolled credential. On success the service returns fresh registration
+        options plus a rotated bindToken. Phase 2 (create): submit the new
+        WebAuthn attestation JSON with that rotated bindToken to enroll the
+        credential and mint an authorization code.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/InlineVerify' }
+      responses:
+        '200': { $ref: '#/components/responses/InlineCredentialAdd' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '410': { $ref: '#/components/responses/Expired' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/inline/password/register:
+    post:
+      tags: [relying-party]
+      summary: register a username/email password account inline
+      description: >
+        Opt-in PASSWORD_AUTH_ENABLED endpoint. Requires at least one username or
+        email plus a password satisfying PASSWORD_MIN_LENGTH. The redirect_uri
+        origin and Origin header rules are identical to passkey ceremonies. The
+        account can later hold both password and passkey credentials under the
+        same pairwise sub. Registration mode open/invite/closed is enforced;
+        invite tokens are consumed atomically in the registration transaction.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PasswordRegisterRequest' }
+      responses:
+        '201':
+          description: password account registered and authorization code minted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PasswordAuthCodeResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { description: feature_disabled when password authentication is disabled, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: username_taken or email_taken, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/inline/password/login:
+    post:
+      tags: [relying-party]
+      summary: authenticate with a username or verified email plus password
+      description: >
+        Resolves identifier as a normalized username, or as an email only when
+        that email is verified on the user row. Unknown identifiers, unverified
+        email addresses, inactive users, and wrong passwords all return the same
+        401 invalid_credentials response. A dummy scrypt verification runs when
+        no password credential is available to reduce enumeration timing signal.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PasswordLoginRequest' }
+      responses:
+        '200':
+          description: password verified and authorization code minted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PasswordAuthCodeResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { description: invalid_client or generic invalid_credentials, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { description: feature_disabled when password authentication is disabled, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/inline/password/set:
+    post:
+      tags: [relying-party]
+      summary: set or replace the password on an existing user
+      description: >
+        Combined-account endpoint for passkey-first users. Authenticate either
+        with Authorization: Bearer <recent id_token> or with RP client
+        credentials plus the pairwise sub in the JSON body. May also set the
+        canonical lowercase username. One users row can then sign in through
+        either password or passkey ceremonies with the same pairwise sub.
+      security: [{ basicAuth: [] }, { bearerIdToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PasswordSetRequest' }
+      responses:
+        '200':
+          description: password credential upserted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PasswordSetResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: username_taken, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/inline/password/reset/start:
+    post:
+      tags: [relying-party]
+      summary: start a password reset by verified email
+      description: >
+        Always returns 202 whether or not an active user with that verified
+        email exists, preventing account enumeration. When the user exists, a
+        purpose=password_reset one-time email challenge is stored hashed and
+        delivered through the configured EmailProvider.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PasswordResetStartRequest' }
+      responses:
+        '202': { description: reset request accepted, content: { application/json: { schema: { $ref: '#/components/schemas/OkResponse' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { description: feature_disabled when password authentication is disabled, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/inline/password/reset/confirm:
+    post:
+      tags: [relying-party]
+      summary: consume a password-reset email challenge and upsert the password
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PasswordResetConfirmRequest' }
+      responses:
+        '200': { description: password reset, content: { application/json: { schema: { $ref: '#/components/schemas/PasswordResetConfirmResponse' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { description: feature_disabled when password authentication is disabled, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/inline/email/login/start:
+    post:
+      tags: [relying-party]
+      summary: start passwordless email OTP login
+      description: >
+        Opt-in EMAIL_AUTH_ENABLED endpoint. The redirect_uri origin must be
+        allowlisted and, when an Origin header is present, must exactly match it.
+        Well-formed requests always return 202 whether or not an active user with
+        that verified email exists, preventing account enumeration. When such a
+        user exists, a purpose=email_login one-time eml_… challenge is stored only
+        as a SHA-256 hash and delivered through the configured EmailProvider.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EmailLoginStartRequest' }
+      responses:
+        '202': { description: login request accepted, content: { application/json: { schema: { $ref: '#/components/schemas/OkResponse' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { description: feature_disabled when email authentication is disabled, or invalid_origin, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/inline/email/login/confirm:
+    post:
+      tags: [relying-party]
+      summary: consume an email login challenge and mint an authorization code
+      description: >
+        Atomically consumes the purpose=email_login token inside the same
+        transaction that mints the approved auth_requests row and one-time
+        authorization code. The user must still exist, be active, and retain the
+        verified email address. The returned code is exchanged at /v1/token with
+        the same mandatory PKCE S256 flow used by passkey and password login;
+        resulting id_tokens use acr=urn:komisar:acr:email and amr=[otp].
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EmailLoginConfirmRequest' }
+      responses:
+        '200':
+          description: email OTP verified and authorization code minted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EmailLoginConfirmResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { description: feature_disabled when email authentication is disabled, or invalid_origin, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/inline/email/verify/start:
+    post:
+      tags: [relying-party]
+      summary: start email verification for an existing or newly registered user
+      description: >
+        Opt-in EMAIL_AUTH_ENABLED endpoint. The normal unauthenticated resend
+        case is a pending registration email; linking an email to an existing
+        account requires a bearer id_token or RP client credentials plus sub.
+        Responses are intentionally generic for unauthenticated unknown email
+        addresses. Verification tokens are stored only as SHA-256 hashes and
+        delivered as structured secrets through EmailProvider.
+      security: [{ basicAuth: [] }, { bearerIdToken: [] }, {}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EmailVerifyStartRequest' }
+      responses:
+        '202': { description: verification request accepted, content: { application/json: { schema: { $ref: '#/components/schemas/OkResponse' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '403': { description: feature_disabled when email authentication is disabled, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: email already belongs to another user, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/inline/email/verify/confirm:
+    post:
+      tags: [relying-party]
+      summary: consume an email verification challenge and mark the email verified
+      description: >
+        Atomically consumes the purpose=verify_email token. If another user
+        already owns the verified email the transaction fails with 409 conflict;
+        unverified email is never used to merge or link identities.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EmailVerifyConfirmRequest' }
+      responses:
+        '200': { description: email verified, content: { application/json: { schema: { $ref: '#/components/schemas/EmailVerifyConfirmResponse' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { description: feature_disabled when email authentication is disabled, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: verified email conflict, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/token:
+    post:
+      tags: [relying-party]
+      summary: exchange a one-time authorization code — server side only
+      description: >
+        Accepts application/json or application/x-www-form-urlencoded. Client
+        authentication is required either in the body or with HTTP Basic auth.
+        The authorization code is consumed atomically and cannot be replayed.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TokenRequest' }
+          application/x-www-form-urlencoded:
+            schema: { $ref: '#/components/schemas/TokenRequest' }
+      responses:
+        '200':
+          description: >
+            Signed ES256 id_token. Claims: iss (API_ORIGIN), aud (CLIENT_ID),
+            pairwise sub, jti, rid (auth request id), auth_time, acr, amr, exp
+            (iat+120s). Optional: nonce, preferred_username, ctx_hash (base64url
+            SHA-256 of the ceremony's action_context, for transaction-binding), act.sub
+            (delegated actor), email/email_verified (only when the user row has
+            an email), roles (sorted effective direct plus group-inherited RBAC
+            roles), and groups (direct group memberships). Empty roles/groups
+            arrays are omitted. Passkey, password, and email-OTP authorization
+            codes respectively mint urn:komisar:acr:passkey,
+            urn:komisar:acr:password (amr=[pwd]), and
+            urn:komisar:acr:email (amr=[otp]).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id_token, assertion, token_type, expires_in]
+                properties:
+                  id_token: { type: string, description: ES256 JWT with pairwise sub and optional preferred_username/ctx_hash/act/email/roles/groups claims }
+                  assertion: { type: string, description: same JWT, retained as a compatibility alias }
+                  token_type: { type: string, enum: [Bearer] }
+                  expires_in: { type: integer, enum: [120] }
+        '400': { $ref: '#/components/responses/InvalidGrant' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/invites:
+    post:
+      tags: [relying-party]
+      summary: mint a single-use registration invite — server side only
+      description: >
+        Creates a registration invite for REGISTRATION_MODE=invite deployments.
+        The raw pki_… inviteToken is returned exactly once in this response;
+        the service stores only its SHA-256 hash. expires_in_seconds defaults
+        to 604800 (seven days) and may be at most 31536000 (one year).
+        Authenticate with HTTP Basic or client credentials in the JSON body.
+      security: [{ basicAuth: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/InviteCreateRequest' }
+      responses:
+        '201':
+          description: invite minted; raw token shown once
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/InviteCreateResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+    get:
+      tags: [relying-party]
+      summary: list registration invites with keyset pagination — server side only
+      description: >
+        Returns safe metadata for all invites using deterministic keyset
+        pagination over created_at or expires_at plus the immutable id
+        tie-breaker. Raw invite tokens and token hashes are never exposed.
+        Revoked invites are hard-deleted and therefore absent from the list.
+        status filters the computed active/expired/consumed lifecycle state.
+      security: [{ basicAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/LimitQuery' }
+        - { $ref: '#/components/parameters/CursorQuery' }
+        - { name: sort, in: query, required: false, schema: { type: string, enum: [created_at, expires_at], default: created_at } }
+        - { $ref: '#/components/parameters/OrderQuery' }
+        - { name: status, in: query, required: false, schema: { type: string, enum: [active, expired, consumed] } }
+      responses:
+        '200':
+          description: invite metadata page
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/InviteList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/invites/{inviteId}:
+    delete:
+      tags: [relying-party]
+      summary: revoke an unused registration invite — server side only
+      description: >
+        Hard-deletes an unconsumed invite. Any registration ceremony already
+        initialized with the token will fail at verify time because the invite
+        can no longer be consumed. Consumed invites cannot be revoked (409).
+      security: [{ basicAuth: [] }]
+      parameters:
+        - { name: inviteId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                client_id: { type: string }
+                client_secret: { type: string }
+      responses:
+        '200':
+          description: invite revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties: { ok: { type: boolean, enum: [true] } }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: invite has already been consumed
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/roles:
+    post:
+      tags: [relying-party]
+      summary: create an RBAC role — server side only
+      description: >
+        Creates a canonical lowercase role slug such as admin, editor, or
+        billing:read. Role names are opaque authorization identifiers, never
+        secrets, and must match ^[a-z0-9][a-z0-9_.:-]{0,63}$. Duplicate names
+        return 409. Authenticate with HTTP Basic or client credentials in the
+        JSON body.
+      security: [{ basicAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RoleCreateRequest' }
+      responses:
+        '201':
+          description: role created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RoleDescriptor' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '409':
+          description: role already exists
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+    get:
+      tags: [relying-party]
+      summary: list RBAC roles with keyset pagination — server side only
+      description: >
+        Returns a deterministic keyset page ordered by the selected allowlisted
+        sort column plus the immutable id tie-breaker. q is a case-insensitive
+        substring filter over name and description. Supply the returned
+        nextCursor unchanged with the same filters and ordering to fetch the
+        next page; it is null when no further page exists.
+      security: [{ basicAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/LimitQuery' }
+        - { $ref: '#/components/parameters/CursorQuery' }
+        - { name: sort, in: query, required: false, schema: { type: string, enum: [name, created_at], default: name } }
+        - { $ref: '#/components/parameters/OrderQuery' }
+        - { name: q, in: query, required: false, schema: { type: string, minLength: 1, maxLength: 256 }, description: case-insensitive substring over name and description }
+      responses:
+        '200':
+          description: role page sorted by canonical name unless overridden
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RoleList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/roles/{name}:
+    delete:
+      tags: [relying-party]
+      summary: delete an RBAC role — server side only
+      description: >
+        Deletes the role definition. Direct user assignments and group-role
+        inheritance rows are removed by ON DELETE CASCADE on both SQLite and
+        PostgreSQL.
+      security: [{ basicAuth: [] }]
+      parameters:
+        - { name: name, in: path, required: true, schema: { $ref: '#/components/schemas/RbacName' } }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                client_id: { type: string }
+                client_secret: { type: string }
+      responses:
+        '200': { description: role deleted, content: { application/json: { schema: { $ref: '#/components/schemas/OkResponse' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/groups:
+    post:
+      tags: [relying-party]
+      summary: create an RBAC group — server side only
+      description: >
+        Creates a canonical lowercase group slug representing a team or org
+        unit. Groups can hold roles and users; users inherit every role held
+        by every group they belong to.
+      security: [{ basicAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/GroupCreateRequest' }
+      responses:
+        '201':
+          description: group created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GroupDescriptor' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '409':
+          description: group already exists
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+    get:
+      tags: [relying-party]
+      summary: list RBAC groups with keyset pagination — server side only
+      description: >
+        Returns a deterministic keyset page ordered by the selected allowlisted
+        sort column plus the immutable id tie-breaker. q is a case-insensitive
+        substring filter over name and description.
+      security: [{ basicAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/LimitQuery' }
+        - { $ref: '#/components/parameters/CursorQuery' }
+        - { name: sort, in: query, required: false, schema: { type: string, enum: [name, created_at], default: name } }
+        - { $ref: '#/components/parameters/OrderQuery' }
+        - { name: q, in: query, required: false, schema: { type: string, minLength: 1, maxLength: 256 }, description: case-insensitive substring over name and description }
+      responses:
+        '200':
+          description: group page sorted by canonical name unless overridden
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GroupList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/groups/{name}:
+    delete:
+      tags: [relying-party]
+      summary: delete an RBAC group — server side only
+      description: >
+        Deletes the group. User memberships and group-role inheritance rows
+        are removed by ON DELETE CASCADE.
+      security: [{ basicAuth: [] }]
+      parameters:
+        - { name: name, in: path, required: true, schema: { $ref: '#/components/schemas/RbacName' } }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                client_id: { type: string }
+                client_secret: { type: string }
+      responses:
+        '200': { description: group deleted, content: { application/json: { schema: { $ref: '#/components/schemas/OkResponse' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/groups/{name}/roles:
+    get:
+      tags: [relying-party]
+      summary: list roles inherited by members of a group — server side only
+      security: [{ basicAuth: [] }]
+      parameters:
+        - { name: name, in: path, required: true, schema: { $ref: '#/components/schemas/RbacName' } }
+      responses:
+        '200':
+          description: sorted role names assigned to the group
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GroupRoles' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/groups/{name}/roles/{role}:
+    put:
+      tags: [relying-party]
+      summary: assign a role to a group — server side only
+      description: Idempotent upsert of the group-role inheritance edge.
+      security: [{ basicAuth: [] }]
+      parameters:
+        - { name: name, in: path, required: true, schema: { $ref: '#/components/schemas/RbacName' } }
+        - { name: role, in: path, required: true, schema: { $ref: '#/components/schemas/RbacName' } }
+      responses:
+        '200': { description: role assigned to group, content: { application/json: { schema: { $ref: '#/components/schemas/OkResponse' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+    delete:
+      tags: [relying-party]
+      summary: remove a role from a group — server side only
+      security: [{ basicAuth: [] }]
+      parameters:
+        - { name: name, in: path, required: true, schema: { $ref: '#/components/schemas/RbacName' } }
+        - { name: role, in: path, required: true, schema: { $ref: '#/components/schemas/RbacName' } }
+      responses:
+        '200': { description: group-role assignment removed, content: { application/json: { schema: { $ref: '#/components/schemas/OkResponse' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/users:
+    get:
+      tags: [relying-party]
+      summary: list users with keyset pagination — server side only
+      description: >
+        Returns safe RP-facing user descriptors. Internal database ids, stored
+        pairwise_sub values, password hashes, credential public keys, and counters
+        are never exposed. sub is computed pairwise for this relying party.
+        q is a case-insensitive substring filter over username and email;
+        status is an exact lifecycle-state filter. Nullable username/email
+        sort values are ordered deterministically as an empty sort key before
+        non-empty values on both SQLite and PostgreSQL.
+      security: [{ basicAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/LimitQuery' }
+        - { $ref: '#/components/parameters/CursorQuery' }
+        - { name: sort, in: query, required: false, schema: { type: string, enum: [created_at, username, email], default: created_at } }
+        - { $ref: '#/components/parameters/OrderQuery' }
+        - { name: status, in: query, required: false, schema: { type: string, minLength: 1, maxLength: 64 } }
+        - { name: q, in: query, required: false, schema: { type: string, minLength: 1, maxLength: 256 }, description: case-insensitive substring over username and email }
+      responses:
+        '200':
+          description: safe user descriptor page
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/audit:
+    get:
+      tags: [relying-party]
+      summary: list operational audit events with keyset pagination — server side only
+      description: >
+        Returns audit metadata ordered by the deterministic (created_at, id)
+        keyset, newest first unless order=asc. action, actor, and target are
+        exact filters; from and to are inclusive epoch-millisecond bounds.
+      security: [{ basicAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/LimitQuery' }
+        - { $ref: '#/components/parameters/CursorQuery' }
+        - { $ref: '#/components/parameters/OrderQuery' }
+        - { name: action, in: query, required: false, schema: { type: string, minLength: 1, maxLength: 128 } }
+        - { name: actor, in: query, required: false, schema: { type: string, minLength: 1, maxLength: 256 } }
+        - { name: target, in: query, required: false, schema: { type: string, minLength: 1, maxLength: 512 } }
+        - { name: from, in: query, required: false, schema: { type: integer, minimum: 0 }, description: inclusive epoch-millisecond lower bound }
+        - { name: to, in: query, required: false, schema: { type: integer, minimum: 0 }, description: inclusive epoch-millisecond upper bound }
+      responses:
+        '200':
+          description: audit event page
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuditList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/stats:
+    get:
+      tags: [relying-party]
+      summary: database table-count summary — server side only
+      description: >
+        Returns the same database object counts exposed in Prometheus form at
+        /metrics, but as authenticated JSON for operators and komisarctl.
+      security: [{ basicAuth: [] }]
+      responses:
+        '200':
+          description: table-count summary
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StatsResponse' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/users/resolve:
+    get:
+      tags: [relying-party]
+      summary: resolve a user identifier to safe RP-facing metadata — server side only
+      description: >
+        Resolves a pairwise sub, canonical username, or verified email address.
+        Unverified email is never accepted as an identity-linking key and returns
+        403 email_not_verified. The response intentionally omits internal database
+        IDs and credential material.
+      security: [{ basicAuth: [] }]
+      parameters:
+        - { name: identifier, in: query, required: true, schema: { type: string, minLength: 1, maxLength: 320 } }
+      responses:
+        '200':
+          description: resolved safe user metadata
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserResolve' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '403':
+          description: email exists but is not verified
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/users/{sub}/roles:
+    get:
+      tags: [relying-party]
+      summary: list direct and effective roles for a user — server side only
+      description: >
+        directRoles contains only user-role assignments. roles is the sorted,
+        deduplicated union of direct roles and roles inherited through group
+        membership.
+      security: [{ basicAuth: [] }]
+      parameters:
+        - { name: sub, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: user role inventory
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserRoles' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/users/{sub}/roles/{name}:
+    put:
+      tags: [relying-party]
+      summary: assign a direct role to a user — server side only
+      description: Idempotent upsert of the user-role assignment edge.
+      security: [{ basicAuth: [] }]
+      parameters:
+        - { name: sub, in: path, required: true, schema: { type: string } }
+        - { name: name, in: path, required: true, schema: { $ref: '#/components/schemas/RbacName' } }
+      responses:
+        '200': { description: role assigned, content: { application/json: { schema: { $ref: '#/components/schemas/OkResponse' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+    delete:
+      tags: [relying-party]
+      summary: revoke a direct role from a user — server side only
+      security: [{ basicAuth: [] }]
+      parameters:
+        - { name: sub, in: path, required: true, schema: { type: string } }
+        - { name: name, in: path, required: true, schema: { $ref: '#/components/schemas/RbacName' } }
+      responses:
+        '200': { description: role revoked, content: { application/json: { schema: { $ref: '#/components/schemas/OkResponse' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/users/{sub}/groups:
+    get:
+      tags: [relying-party]
+      summary: list a user's direct group memberships — server side only
+      security: [{ basicAuth: [] }]
+      parameters:
+        - { name: sub, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: user group inventory
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserGroups' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/users/{sub}/groups/{name}:
+    put:
+      tags: [relying-party]
+      summary: add a user to a group — server side only
+      description: Idempotent upsert of the user-group membership edge.
+      security: [{ basicAuth: [] }]
+      parameters:
+        - { name: sub, in: path, required: true, schema: { type: string } }
+        - { name: name, in: path, required: true, schema: { $ref: '#/components/schemas/RbacName' } }
+      responses:
+        '200': { description: user added to group, content: { application/json: { schema: { $ref: '#/components/schemas/OkResponse' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+    delete:
+      tags: [relying-party]
+      summary: remove a user from a group — server side only
+      security: [{ basicAuth: [] }]
+      parameters:
+        - { name: sub, in: path, required: true, schema: { type: string } }
+        - { name: name, in: path, required: true, schema: { $ref: '#/components/schemas/RbacName' } }
+      responses:
+        '200': { description: user removed from group, content: { application/json: { schema: { $ref: '#/components/schemas/OkResponse' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/users/{sub}:
+    delete:
+      tags: [relying-party]
+      summary: erase a user by pairwise sub — GDPR Art. 17 — server side only
+      parameters:
+        - { name: sub, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                client_id: { type: string }
+                client_secret: { type: string }
+      responses:
+        '200':
+          description: user, credentials, recovery codes, and email verification rows erased
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties: { ok: { type: boolean, enum: [true] } }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v1/users/{sub}/credentials:
+    get:
+      tags: [relying-party]
+      summary: list a user's passkey credentials — server side only
+      description: >
+        Returns safe per-credential metadata (id, device_name, transports,
+        backup flags, created/last-used epoch-ms timestamps). Public key
+        material and counters are never exposed. Authenticate with HTTP Basic
+        (client_id:client_secret) or client credentials in an optional body.
+      security: [{ basicAuth: [] }]
+      parameters:
+        - { name: sub, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: credential descriptors for the resolved pairwise subject
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CredentialList' }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/users/{sub}/credentials/{credentialId}:
+    delete:
+      tags: [relying-party]
+      summary: revoke one passkey credential — server side only
+      description: >
+        Removes the passkey so it can no longer authenticate. When this is the
+        final passkey, revocation is allowed only if the user still has a
+        password credential; otherwise the endpoint returns 409 last_credential
+        and full erasure remains DELETE /v1/users/{sub}.
+      security: [{ basicAuth: [] }]
+      parameters:
+        - { name: sub, in: path, required: true, schema: { type: string } }
+        - { name: credentialId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                client_id: { type: string }
+                client_secret: { type: string }
+      responses:
+        '200':
+          description: credential revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, remainingCredentials]
+                properties:
+                  ok: { type: boolean, enum: [true] }
+                  remainingCredentials: { type: integer, minimum: 1 }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/LastCredential' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /.well-known/jwks.json:
+    get:
+      tags: [operations]
+      summary: public JWKS for id_token verification
+      responses:
+        '200':
+          description: public ES256 keys
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [keys]
+                properties:
+                  keys:
+                    type: array
+                    items: { type: object }
+  /.well-known/openid-configuration:
+    get:
+      tags: [operations]
+      summary: OIDC-shaped discovery for the headless inline authentication service
+      description: >
+        There is deliberately no authorization_endpoint because this service does
+        not host redirects. inline_authorization_endpoint and sibling extension
+        fields identify the JSON ceremony initialization endpoints.
+      responses:
+        '200': { $ref: '#/components/responses/Discovery' }
+  /.well-known/oauth-authorization-server:
+    get:
+      tags: [operations]
+      summary: OAuth authorization-server metadata alias
+      responses:
+        '200': { $ref: '#/components/responses/Discovery' }
+  /healthz:
+    get:
+      tags: [operations]
+      summary: liveness probe
+      responses:
+        '200': { description: process is alive }
+  /readyz:
+    get:
+      tags: [operations]
+      summary: readiness probe including configured-database readability
+      responses:
+        '200': { description: ready }
+        '503': { description: degraded or draining }
+  /v1/elements.js:
+    get:
+      tags: [operations]
+      summary: CORS-open browser bundle defining <komisar-login> and headless inline helpers
+      responses:
+        '200': { description: JavaScript module }
+  /openapi.yaml:
+    get:
+      tags: [operations]
+      summary: this OpenAPI document
+      responses:
+        '200': { description: OpenAPI 3.1 YAML }
+  /llms.txt:
+    get:
+      tags: [operations]
+      summary: concise agent-oriented integration guide
+      responses:
+        '200': { description: text guide }
+  /llms-full.txt:
+    get:
+      tags: [operations]
+      summary: agent-oriented guide plus embedded OpenAPI document
+      responses:
+        '200': { description: text guide and specification }
+  /metrics:
+    get:
+      tags: [operations]
+      summary: Prometheus text metrics
+      responses:
+        '200': { description: Prometheus text format }
+components:
+  parameters:
+    LimitQuery:
+      name: limit
+      in: query
+      required: false
+      schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+      description: maximum number of rows in this keyset page
+    CursorQuery:
+      name: cursor
+      in: query
+      required: false
+      schema: { type: string, minLength: 1, maxLength: 4096 }
+      description: opaque base64url keyset cursor returned as nextCursor by the prior page
+    OrderQuery:
+      name: order
+      in: query
+      required: false
+      schema: { type: string, enum: [asc, desc] }
+      description: keyset direction; endpoint-specific default is documented in the response description
+  schemas:
+    InlineInit:
+      type: object
+      required: [client_id, redirect_uri, code_challenge]
+      properties:
+        client_id: { type: string, description: configured single-tenant CLIENT_ID }
+        redirect_uri: { type: string, format: uri, description: exact callback URI; its origin must be allowlisted }
+        code_challenge: { type: string, minLength: 43, maxLength: 128, description: base64url(SHA-256(code_verifier)) }
+        code_challenge_method: { type: string, enum: [S256], default: S256 }
+        state: { type: string, maxLength: 512 }
+        nonce: { type: string, maxLength: 512 }
+        action_context: { type: string, maxLength: 512, description: opaque RP-provided context; its base64url SHA-256 is echoed as the ctx_hash id_token claim }
+        actor: { type: string, maxLength: 128, description: optional acting-party subject minted as the act.sub id_token claim }
+        device_name: { type: string, minLength: 1, maxLength: 128, description: friendly label stored on the newly enrolled credential (register/recover/add only) }
+        invite_token: { type: string, description: pki_… single-use registration invite; required only when REGISTRATION_MODE=invite }
+      additionalProperties: true
+    InlineRecoverInit:
+      allOf:
+        - $ref: '#/components/schemas/InlineInit'
+        - type: object
+          required: [recovery_code]
+          properties:
+            recovery_code: { type: string, minLength: 8, maxLength: 128, description: pkr-… single-use recovery code }
+            revoke_existing: { type: boolean, default: true, description: revoke all pre-existing credentials when recovery completes }
+    InlineVerify:
+      type: object
+      required: [requestId, bindToken, response]
+      properties:
+        requestId: { type: string, format: uuid }
+        bindToken: { type: string, minLength: 16, maxLength: 128 }
+        response: { type: object, description: browser WebAuthn JSON response }
+    OkResponse:
+      type: object
+      required: [ok]
+      properties:
+        ok: { type: boolean, enum: [true] }
+    PasswordRegisterRequest:
+      type: object
+      required: [password, redirect_uri, code_challenge]
+      properties:
+        client_id: { type: string, description: optional configured CLIENT_ID check }
+        username: { type: string, pattern: '^[a-z0-9_.-]{3,32}$', description: canonical lowercase username; uppercase input is normalized }
+        email: { type: string, format: email, maxLength: 320, description: normalized lowercase email; only verified email can later sign in }
+        password: { type: string, minLength: 1, maxLength: 128, format: password, description: never logged or returned; must satisfy deployment PASSWORD_MIN_LENGTH }
+        redirect_uri: { type: string, format: uri }
+        code_challenge: { type: string, minLength: 43, maxLength: 128 }
+        state: { type: string, maxLength: 512 }
+        nonce: { type: string, maxLength: 512 }
+        invite_token: { type: string, description: required in invite registration mode }
+      additionalProperties: true
+    PasswordLoginRequest:
+      type: object
+      required: [identifier, password, redirect_uri, code_challenge]
+      properties:
+        client_id: { type: string }
+        identifier: { type: string, minLength: 1, maxLength: 320, description: normalized username or verified email }
+        password: { type: string, minLength: 1, maxLength: 128, format: password }
+        redirect_uri: { type: string, format: uri }
+        code_challenge: { type: string, minLength: 43, maxLength: 128 }
+        state: { type: string, maxLength: 512 }
+        nonce: { type: string, maxLength: 512 }
+      additionalProperties: true
+    PasswordAuthCodeResponse:
+      type: object
+      required: [ok, code, redirect, redirect_uri]
+      properties:
+        ok: { type: boolean, enum: [true] }
+        acr: { type: string, enum: ['urn:komisar:acr:password'] }
+        code: { type: string, description: one-time authorization code for POST /v1/token }
+        state: { type: string }
+        redirect: { type: string, format: uri, description: redirect_uri with code/state query parameters }
+        redirect_uri: { type: string, format: uri, description: original redirect_uri required at token exchange }
+        email_verification_required: { type: boolean, description: registration responses only }
+    PasswordSetRequest:
+      type: object
+      required: [password]
+      properties:
+        sub: { type: string, description: required with RP client credentials; optional consistency check with bearer id_token }
+        username: { type: string, pattern: '^[a-z0-9_.-]{3,32}$' }
+        password: { type: string, minLength: 1, maxLength: 128, format: password }
+        client_id: { type: string }
+        client_secret: { type: string, format: password }
+      additionalProperties: true
+    PasswordSetResponse:
+      type: object
+      required: [ok, sub, username, password_set]
+      properties:
+        ok: { type: boolean, enum: [true] }
+        sub: { type: string }
+        username: { type: string, nullable: true }
+        password_set: { type: boolean, enum: [true] }
+    PasswordResetStartRequest:
+      type: object
+      required: [email]
+      properties:
+        email: { type: string, format: email, maxLength: 320 }
+    PasswordResetConfirmRequest:
+      type: object
+      required: [email, token, password]
+      properties:
+        email: { type: string, format: email, maxLength: 320 }
+        token: { type: string, minLength: 6, maxLength: 128, description: one-time prt_… reset code }
+        password: { type: string, minLength: 1, maxLength: 128, format: password }
+    PasswordResetConfirmResponse:
+      type: object
+      required: [ok, password_reset]
+      properties:
+        ok: { type: boolean, enum: [true] }
+        password_reset: { type: boolean, enum: [true] }
+    EmailVerifyStartRequest:
+      type: object
+      required: [email]
+      properties:
+        email: { type: string, format: email, maxLength: 320 }
+        sub: { type: string, description: pairwise subject when using RP client credentials }
+        client_id: { type: string }
+        client_secret: { type: string, format: password }
+      additionalProperties: true
+    EmailVerifyConfirmRequest:
+      type: object
+      required: [email, token]
+      properties:
+        email: { type: string, format: email, maxLength: 320 }
+        token: { type: string, minLength: 6, maxLength: 128, description: one-time evt_… verification code }
+    EmailVerifyConfirmResponse:
+      type: object
+      required: [ok, email, email_verified]
+      properties:
+        ok: { type: boolean, enum: [true] }
+        email: { type: string, format: email }
+        email_verified: { type: boolean, enum: [true] }
+    EmailLoginStartRequest:
+      type: object
+      required: [email, redirect_uri, code_challenge]
+      properties:
+        email: { type: string, format: email, maxLength: 320, description: normalized lowercase email; login tokens are sent only for active verified-email users }
+        redirect_uri: { type: string, format: uri }
+        code_challenge: { type: string, minLength: 43, maxLength: 128, description: base64url S256 PKCE challenge }
+        state: { type: string, maxLength: 512 }
+        nonce: { type: string, maxLength: 512 }
+      additionalProperties: true
+    EmailLoginConfirmRequest:
+      type: object
+      required: [token, redirect_uri, code_challenge]
+      properties:
+        token: { type: string, minLength: 6, maxLength: 128, description: one-time eml_… email login code }
+        redirect_uri: { type: string, format: uri }
+        code_challenge: { type: string, minLength: 43, maxLength: 128 }
+        state: { type: string, maxLength: 512 }
+        nonce: { type: string, maxLength: 512 }
+      additionalProperties: true
+    EmailLoginConfirmResponse:
+      type: object
+      required: [ok, acr, code, redirect, redirect_uri]
+      properties:
+        ok: { type: boolean, enum: [true] }
+        acr: { type: string, enum: ['urn:komisar:acr:email'] }
+        code: { type: string, description: one-time authorization code for POST /v1/token }
+        state: { type: string }
+        redirect: { type: string, format: uri, description: redirect_uri with code/state query parameters }
+        redirect_uri: { type: string, format: uri, description: original redirect_uri required at token exchange }
+    TokenRequest:
+      type: object
+      required: [code, client_id, client_secret, redirect_uri, code_verifier]
+      properties:
+        grant_type: { type: string, enum: [authorization_code], default: authorization_code }
+        code: { type: string, minLength: 8 }
+        client_id: { type: string, minLength: 1 }
+        client_secret: { type: string, minLength: 8 }
+        redirect_uri: { type: string, format: uri }
+        code_verifier: { type: string, minLength: 43, maxLength: 128 }
+    InviteCreateRequest:
+      type: object
+      properties:
+        expires_in_seconds: { type: integer, minimum: 1, maximum: 31536000, default: 604800 }
+        label: { type: string, minLength: 1, maxLength: 128, description: operator-visible invite note }
+        client_id: { type: string, description: alternative to HTTP Basic authentication }
+        client_secret: { type: string, description: alternative to HTTP Basic authentication }
+      additionalProperties: true
+    InviteCreateResponse:
+      type: object
+      required: [inviteId, inviteToken, expiresAt]
+      properties:
+        inviteId: { type: string, format: uuid }
+        inviteToken: { type: string, description: raw pki_… invite token returned exactly once }
+        expiresAt: { type: integer, description: epoch milliseconds }
+    InviteDescriptor:
+      type: object
+      required: [inviteId, label, status, createdAt, expiresAt, consumedAt]
+      properties:
+        inviteId: { type: string, format: uuid }
+        label: { type: string, nullable: true }
+        status: { type: string, enum: [active, expired, consumed] }
+        createdAt: { type: integer, description: epoch milliseconds }
+        expiresAt: { type: integer, description: epoch milliseconds }
+        consumedAt: { type: integer, nullable: true, description: epoch milliseconds }
+    InviteList:
+      type: object
+      required: [invites]
+      properties:
+        invites:
+          type: array
+          items: { $ref: '#/components/schemas/InviteDescriptor' }
+        nextCursor: { type: string, nullable: true, description: pass as cursor for the next page; null when exhausted }
+    CredentialDescriptor:
+      type: object
+      required: [credentialId, createdAt]
+      properties:
+        credentialId: { type: string, description: WebAuthn credential id (base64url) }
+        deviceName: { type: string, nullable: true }
+        transports: { type: array, items: { type: string } }
+        aaguid: { type: string, nullable: true }
+        backupEligible: { type: boolean, nullable: true }
+        backupState: { type: boolean, nullable: true }
+        createdAt: { type: integer, description: epoch milliseconds }
+        lastUsedAt: { type: integer, nullable: true, description: epoch milliseconds of the last successful assertion }
+    CredentialList:
+      type: object
+      required: [sub, credentials]
+      properties:
+        sub: { type: string, description: resolved pairwise subject }
+        credentials:
+          type: array
+          items: { $ref: '#/components/schemas/CredentialDescriptor' }
+    RbacName:
+      type: string
+      pattern: '^[a-z0-9][a-z0-9_.:-]{0,63}$'
+      minLength: 1
+      maxLength: 64
+      description: canonical lowercase RBAC slug
+    RoleDescriptor:
+      type: object
+      required: [name, description, createdAt]
+      properties:
+        name: { $ref: '#/components/schemas/RbacName' }
+        description: { type: string, nullable: true }
+        createdAt: { type: integer, description: epoch milliseconds }
+    RoleCreateRequest:
+      type: object
+      required: [name]
+      properties:
+        name: { $ref: '#/components/schemas/RbacName' }
+        description: { type: string, minLength: 1, maxLength: 512 }
+        client_id: { type: string, description: alternative to HTTP Basic authentication }
+        client_secret: { type: string, format: password, description: alternative to HTTP Basic authentication }
+      additionalProperties: true
+    RoleList:
+      type: object
+      required: [roles]
+      properties:
+        roles:
+          type: array
+          items: { $ref: '#/components/schemas/RoleDescriptor' }
+        nextCursor: { type: string, nullable: true, description: pass as cursor for the next page; null when exhausted }
+    GroupDescriptor:
+      type: object
+      required: [name, description, createdAt]
+      properties:
+        name: { $ref: '#/components/schemas/RbacName' }
+        description: { type: string, nullable: true }
+        createdAt: { type: integer, description: epoch milliseconds }
+    GroupCreateRequest:
+      type: object
+      required: [name]
+      properties:
+        name: { $ref: '#/components/schemas/RbacName' }
+        description: { type: string, minLength: 1, maxLength: 512 }
+        client_id: { type: string, description: alternative to HTTP Basic authentication }
+        client_secret: { type: string, format: password, description: alternative to HTTP Basic authentication }
+      additionalProperties: true
+    GroupList:
+      type: object
+      required: [groups]
+      properties:
+        groups:
+          type: array
+          items: { $ref: '#/components/schemas/GroupDescriptor' }
+        nextCursor: { type: string, nullable: true, description: pass as cursor for the next page; null when exhausted }
+    GroupRoles:
+      type: object
+      required: [group, roles]
+      properties:
+        group: { $ref: '#/components/schemas/RbacName' }
+        roles:
+          type: array
+          items: { $ref: '#/components/schemas/RbacName' }
+          description: sorted roles assigned to this group
+    UserRoles:
+      type: object
+      required: [sub, roles, directRoles]
+      properties:
+        sub: { type: string, description: pairwise subject }
+        roles:
+          type: array
+          items: { $ref: '#/components/schemas/RbacName' }
+          description: sorted deduplicated effective roles (direct plus group-inherited)
+        directRoles:
+          type: array
+          items: { $ref: '#/components/schemas/RbacName' }
+          description: sorted direct user-role assignments only
+    UserGroups:
+      type: object
+      required: [sub, groups]
+      properties:
+        sub: { type: string, description: pairwise subject }
+        groups:
+          type: array
+          items: { $ref: '#/components/schemas/RbacName' }
+          description: sorted direct group memberships
+    UserResolve:
+      type: object
+      required: [sub, username, email, emailVerified]
+      properties:
+        sub: { type: string, description: pairwise subject suitable for assignment endpoints }
+        username: { type: string, nullable: true }
+        email: { type: string, nullable: true }
+        emailVerified: { type: boolean }
+    UserDescriptor:
+      type: object
+      required: [sub, username, email, emailVerified, status, createdAt, hasPassword, passkeyCount]
+      properties:
+        sub: { type: string, description: pairwise subject computed for this relying party }
+        username: { type: string, nullable: true }
+        email: { type: string, nullable: true }
+        emailVerified: { type: boolean }
+        status: { type: string }
+        createdAt: { type: integer, description: epoch milliseconds }
+        hasPassword: { type: boolean, description: whether a password credential exists; hashes are never exposed }
+        passkeyCount: { type: integer, minimum: 0 }
+    UserList:
+      type: object
+      required: [users, nextCursor]
+      properties:
+        users:
+          type: array
+          items: { $ref: '#/components/schemas/UserDescriptor' }
+        nextCursor: { type: string, nullable: true }
+    AuditEventDescriptor:
+      type: object
+      required: [id, actor, action, target, ip, ua, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        actor: { type: string }
+        action: { type: string }
+        target: { type: string, nullable: true }
+        ip: { type: string, nullable: true }
+        ua: { type: string, nullable: true }
+        createdAt: { type: integer, description: epoch milliseconds }
+    AuditList:
+      type: object
+      required: [events, nextCursor]
+      properties:
+        events:
+          type: array
+          items: { $ref: '#/components/schemas/AuditEventDescriptor' }
+        nextCursor: { type: string, nullable: true }
+    TableCounts:
+      type: object
+      required: [users, credentials, auth_requests_24h, authorization_codes_active, assertions_24h, active_jwks_keys, email_verifications_pending, audit_events]
+      properties:
+        users: { type: integer, minimum: 0 }
+        credentials: { type: integer, minimum: 0 }
+        auth_requests_24h: { type: integer, minimum: 0 }
+        authorization_codes_active: { type: integer, minimum: 0 }
+        assertions_24h: { type: integer, minimum: 0 }
+        active_jwks_keys: { type: integer, minimum: 0 }
+        email_verifications_pending: { type: integer, minimum: 0 }
+        audit_events: { type: integer, minimum: 0 }
+    StatsResponse:
+      type: object
+      required: [counts]
+      properties:
+        counts: { $ref: '#/components/schemas/TableCounts' }
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            requestId: { type: string }
+            issues:
+              type: array
+              items:
+                type: object
+                properties:
+                  path: { type: string }
+                  message: { type: string }
+        error_description: { type: string }
+  responses:
+    InlineOptions:
+      description: WebAuthn options bound to a five-minute server-side request
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [requestId, bindToken, options]
+            properties:
+              requestId: { type: string, format: uuid }
+              bindToken: { type: string, description: must be returned by the same caller at verify time }
+              stage: { type: string, enum: [create], description: present when bearer id_token authentication skips the initial passkey assertion }
+              options: { type: object, description: WebAuthn creation or request options JSON }
+    InlineComplete:
+      description: verified ceremony
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [ok, code, redirect]
+            properties:
+              ok: { type: boolean, enum: [true] }
+              acr: { type: string }
+              code: { type: string }
+              state: { type: string }
+              redirect: { type: string, format: uri }
+    InlineRegisterComplete:
+      description: verified enrollment or recovery; ten fresh recovery codes are shown once
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [ok, code, redirect, recoveryCodes]
+            properties:
+              ok: { type: boolean, enum: [true] }
+              acr: { type: string }
+              code: { type: string }
+              state: { type: string }
+              redirect: { type: string, format: uri }
+              recoveryCodes:
+                type: array
+                minItems: 10
+                maxItems: 10
+                items: { type: string }
+    InlineCredentialAdd:
+      description: >
+        Two shapes: stage=create carries fresh registration options and a
+        rotated bindToken for phase 2; stage=complete carries the minted
+        authorization code after the new credential is enrolled.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [ok, stage]
+            properties:
+              ok: { type: boolean, enum: [true] }
+              stage: { type: string, enum: [create, complete] }
+              requestId: { type: string, format: uuid }
+              bindToken: { type: string, description: rotated token for the create-phase verify }
+              options: { type: object, description: WebAuthn creation options JSON }
+              acr: { type: string }
+              code: { type: string }
+              state: { type: string }
+              redirect: { type: string, format: uri }
+    Discovery:
+      description: discovery metadata
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [issuer, token_endpoint, jwks_uri]
+            properties:
+              issuer: { type: string }
+              token_endpoint: { type: string }
+              jwks_uri: { type: string }
+              inline_authorization_endpoint: { type: string }
+              inline_registration_endpoint: { type: string }
+              inline_recovery_endpoint: { type: string }
+              inline_credential_add_endpoint: { type: string }
+              inline_password_register_endpoint: { type: string }
+              inline_password_login_endpoint: { type: string }
+              inline_password_set_endpoint: { type: string }
+              inline_password_reset_endpoint: { type: string }
+              inline_email_verify_endpoint: { type: string }
+              inline_email_login_endpoint: { type: string }
+              registration_mode: { type: string, enum: [open, invite, closed] }
+              rp_id_mode: { type: string, enum: [origin, configured], description: origin uses each redirect_uri hostname as WebAuthn rpId; configured uses the parent RP_ID for RP_ID and its subdomains }
+              acr_values_supported:
+                type: array
+                items: { type: string }
+              claims_supported:
+                type: array
+                items: { type: string }
+    BadRequest:
+      description: invalid input, unknown credential, failed WebAuthn verification, or invalid recovery code
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    InvalidClient:
+      description: unknown client_id or wrong client_secret
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    InvalidGrant:
+      description: code expired/consumed, redirect_uri mismatch, or wrong code_verifier
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    Forbidden:
+      description: Origin/header or inline binding mismatch, registration closed, or missing/invalid invite
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    Expired:
+      description: ceremony request expired
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    NotFound:
+      description: resource not found
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    LastCredential:
+      description: refusing to revoke the last remaining sign-in credential
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    RateLimited:
+      description: too many requests; includes Retry-After
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+  securitySchemes:
+    basicAuth:
+      type: http
+      scheme: basic
+      description: client_id:client_secret for server-to-server RP calls
+    bearerIdToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: recent ES256 id_token issued by this service

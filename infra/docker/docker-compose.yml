@@ -1,0 +1,35 @@
+# Zero-config single-node SQLite deployment (default).
+# Multi-pod PostgreSQL example: docker-compose.multipod.yml in this directory.
+name: komisar
+
+services:
+  komisar:
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile
+    environment:
+      NODE_ENV: development
+      PORT: 3000
+      DATABASE_URL: /data/komisar.db
+      DB_POOL_MAX: 10
+      RP_ID: localhost
+      RP_NAME: Komisar
+      API_ORIGIN: http://localhost:3000
+      ALLOWED_ORIGINS: http://localhost:3000,http://localhost:4000,http://localhost:5173
+      CLIENT_ID: default
+      CLIENT_SECRET: dev-client-secret-change-me
+      APP_SUB_PEPPER: dev-only-change-me-32-bytes-minimum!!
+      EMAIL_PROVIDER: disabled
+      LOG_LEVEL: info
+    ports:
+      - "3000:3000"
+    volumes:
+      - komisar_data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  komisar_data:

@@ -1,0 +1,30 @@
+{
+  "name": "@komisar/db",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Komisar SQLite and PostgreSQL persistence layer",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/EpicQuest-Studios/komisar.git",
+    "directory": "packages/db"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.0"
+  },
+  "dependencies": {
+    "postgres": "4.1.1"
+  }
+}

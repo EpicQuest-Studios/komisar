@@ -1,0 +1,32 @@
+{
+  "name": "@komisar/demo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "dev": "tsx watch --env-file-if-exists=.env src/index.ts",
+    "build": "tsdown",
+    "start": "node dist/index.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.1.8",
+    "hono": "^4.13.19",
+    "jose": "^6.0.0"
+  },
+  "devDependencies": {
+    "tsdown": "^0.23.7",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  },
+  "license": "Apache-2.0",
+  "description": "Komisar demo relying-party application",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/EpicQuest-Studios/komisar.git",
+    "directory": "apps/demo"
+  }
+}

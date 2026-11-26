@@ -1,0 +1,32 @@
+# Optional ingress template. It is intentionally not included in
+# kustomization.yaml because ingress controllers, ingress classes, DNS, and TLS
+# are cluster-specific. Edit the class and host before applying this file.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: komisar-api
+  namespace: komisar
+  labels:
+    app.kubernetes.io/name: komisar-api
+    app.kubernetes.io/instance: komisar
+    app.kubernetes.io/component: api
+    app.kubernetes.io/part-of: komisar
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - auth.example.com
+      secretName: komisar-api-tls
+  rules:
+    - host: auth.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: komisar-api
+                port:
+                  number: 80

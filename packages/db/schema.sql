@@ -1,0 +1,181 @@
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  username TEXT UNIQUE,
+  pairwise_sub TEXT UNIQUE,
+  email TEXT UNIQUE,
+  email_verified_at INTEGER,
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS roles (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  description TEXT,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS groups (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  description TEXT,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_roles (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  role_id TEXT NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+  assigned_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, role_id)
+);
+CREATE INDEX IF NOT EXISTS user_roles_role_idx
+  ON user_roles (role_id);
+
+CREATE TABLE IF NOT EXISTS user_groups (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+  assigned_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, group_id)
+);
+CREATE INDEX IF NOT EXISTS user_groups_group_idx
+  ON user_groups (group_id);
+
+CREATE TABLE IF NOT EXISTS group_roles (
+  group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+  role_id TEXT NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+  assigned_at INTEGER NOT NULL,
+  PRIMARY KEY (group_id, role_id)
+);
+CREATE INDEX IF NOT EXISTS group_roles_role_idx
+  ON group_roles (role_id);
+
+CREATE TABLE IF NOT EXISTS webauthn_credentials (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  credential_id TEXT NOT NULL UNIQUE,
+  public_key BLOB NOT NULL,
+  counter INTEGER NOT NULL DEFAULT 0,
+  transports TEXT NOT NULL DEFAULT '[]',
+  aaguid TEXT,
+  backup_eligible INTEGER,
+  backup_state INTEGER,
+  device_name TEXT,
+  last_used_at INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS webauthn_credentials_user_idx
+  ON webauthn_credentials (user_id);
+
+CREATE TABLE IF NOT EXISTS password_credentials (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+  password_hash TEXT NOT NULL,
+  algorithm TEXT NOT NULL DEFAULT 'scrypt',
+  updated_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS password_credentials_user_idx
+  ON password_credentials (user_id);
+
+CREATE TABLE IF NOT EXISTS recovery_codes (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  code_hmac BLOB NOT NULL UNIQUE,
+  consumed_at INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS recovery_codes_user_idx
+  ON recovery_codes (user_id);
+
+CREATE TABLE IF NOT EXISTS registration_invites (
+  id TEXT PRIMARY KEY,
+  token_hash BLOB NOT NULL UNIQUE,
+  label TEXT,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  consumed_at INTEGER,
+  consumed_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS registration_invites_expiry_idx
+  ON registration_invites (expires_at);
+CREATE INDEX IF NOT EXISTS registration_invites_consumed_user_idx
+  ON registration_invites (consumed_by_user_id);
+
+CREATE TABLE IF NOT EXISTS auth_requests (
+  id TEXT PRIMARY KEY,
+  user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  kind TEXT NOT NULL,
+  challenge BLOB NOT NULL,
+  origin TEXT NOT NULL,
+  session_binding TEXT,
+  context TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL DEFAULT 'pending',
+  expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS auth_requests_expiry_idx
+  ON auth_requests (expires_at);
+CREATE INDEX IF NOT EXISTS auth_requests_user_idx
+  ON auth_requests (user_id, created_at);
+
+CREATE TABLE IF NOT EXISTS authorization_codes (
+  id TEXT PRIMARY KEY,
+  auth_request_id TEXT NOT NULL REFERENCES auth_requests(id) ON DELETE CASCADE,
+  code_hash BLOB NOT NULL UNIQUE,
+  expires_at INTEGER NOT NULL,
+  consumed_at INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS authorization_codes_request_idx
+  ON authorization_codes (auth_request_id);
+CREATE INDEX IF NOT EXISTS authorization_codes_expiry_idx
+  ON authorization_codes (expires_at);
+
+CREATE TABLE IF NOT EXISTS assertions (
+  id TEXT PRIMARY KEY,
+  auth_request_id TEXT NOT NULL REFERENCES auth_requests(id) ON DELETE CASCADE,
+  jti TEXT NOT NULL UNIQUE,
+  issued_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS assertions_request_idx
+  ON assertions (auth_request_id);
+CREATE INDEX IF NOT EXISTS assertions_issued_idx
+  ON assertions (issued_at);
+
+CREATE TABLE IF NOT EXISTS jwks_keys (
+  id TEXT PRIMARY KEY,
+  kid TEXT NOT NULL UNIQUE,
+  private_jwk TEXT NOT NULL,
+  public_jwk TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS jwks_keys_status_idx
+  ON jwks_keys (status, created_at);
+
+CREATE TABLE IF NOT EXISTS email_verifications (
+  id TEXT PRIMARY KEY,
+  user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+  email TEXT NOT NULL,
+  purpose TEXT NOT NULL,
+  token_hash BLOB NOT NULL UNIQUE,
+  expires_at INTEGER NOT NULL,
+  consumed_at INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS email_verifications_user_idx
+  ON email_verifications (user_id, purpose);
+CREATE INDEX IF NOT EXISTS email_verifications_expiry_idx
+  ON email_verifications (expires_at);
+
+CREATE TABLE IF NOT EXISTS audit_events (
+  id TEXT PRIMARY KEY,
+  actor TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target TEXT,
+  ip TEXT,
+  ua TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS audit_events_created_idx
+  ON audit_events (created_at);

@@ -1,0 +1,50 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-isolation
+  namespace: komisar
+  labels:
+    app.kubernetes.io/name: komisar-postgres
+    app.kubernetes.io/instance: komisar
+    app.kubernetes.io/component: database
+    app.kubernetes.io/part-of: komisar
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: komisar-postgres
+      app.kubernetes.io/instance: komisar
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: komisar-api
+              app.kubernetes.io/instance: komisar
+      ports:
+        - protocol: TCP
+          port: 5432
+  egress: []
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: komisar-api-ingress
+  namespace: komisar
+  labels:
+    app.kubernetes.io/name: komisar-api
+    app.kubernetes.io/instance: komisar
+    app.kubernetes.io/component: api
+    app.kubernetes.io/part-of: komisar
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: komisar-api
+      app.kubernetes.io/instance: komisar
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 3000
