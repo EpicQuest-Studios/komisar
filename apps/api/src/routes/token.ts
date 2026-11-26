@@ -336,6 +336,13 @@ export function tokenRoutes(deps: AppDeps) {
           inline_email_login_endpoint: `${deps.env.API_ORIGIN}/v1/inline/email/login/start`,
         }
       : {}),
+    ...(deps.env.POW_ENABLED
+      ? {
+          pow_challenge_endpoint: `${deps.env.API_ORIGIN}/v1/pow/challenge`,
+          pow_flows: deps.env.POW_PROTECT.split(",").map((flow) => flow.trim()).filter(Boolean),
+          pow_difficulty: deps.env.POW_DIFFICULTY,
+        }
+      : {}),
     registration_mode: deps.env.REGISTRATION_MODE,
     rp_id_mode: deps.env.RP_ID_MODE,
     response_types_supported: ["code"],

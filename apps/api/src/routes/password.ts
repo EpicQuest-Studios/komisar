@@ -42,6 +42,7 @@ import { bodyClientCredentialsValid } from "../lib/body-client-auth.js";
 import { newEmailChallenge, sendEmailChallenge } from "../lib/email-challenges.js";
 import { authenticateBearerIdToken } from "../lib/id-token-auth.js";
 import { rateLimitExceeded } from "../lib/route-rate-limit.js";
+import { requirePow } from "../lib/pow.js";
 import { abortTx, transact } from "../lib/tx.js";
 import { pairwiseSubForUser, resolveUserBySub } from "../lib/user-resolution.js";
 import {
@@ -198,6 +199,9 @@ export function passwordRoutes(deps: AppDeps) {
       inviteId = invite.id;
     }
 
+    const powFailure = await requirePow(deps, c, body.pow, "register");
+    if (powFailure) return powFailure;
+
     const passwordHash = await hashPassword(body.password);
     const emailVerification =
       body.email && deps.env.EMAIL_AUTH_ENABLED
@@ -320,6 +324,9 @@ export function passwordRoutes(deps: AppDeps) {
       c.header("retry-after", "300");
       return c.json(err("rate_limited", "too many requests"), 429);
     }
+
+    const powFailure = await requirePow(deps, c, body.pow, "password");
+    if (powFailure) return powFailure;
 
     let user: UserRow | undefined;
     if (identifier.includes("@")) {
@@ -464,6 +471,9 @@ export function passwordRoutes(deps: AppDeps) {
       c.header("retry-after", "600");
       return c.json(err("rate_limited", "too many requests"), 429);
     }
+
+    const powFailure = await requirePow(deps, c, body.pow, "password");
+    if (powFailure) return powFailure;
 
     const user = await getUserByEmail(deps.db, email);
     if (user?.status === "active" && user.email_verified_at !== null) {

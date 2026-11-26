@@ -113,6 +113,15 @@ export interface EmailVerificationRow {
   created_at: number;
 }
 
+export interface PowChallengeRow {
+  id: string;
+  challenge: string;
+  difficulty: number;
+  expires_at: number;
+  consumed_at: number | null;
+  created_at: number;
+}
+
 export interface AuditEventRow {
   id: string;
   actor: string;

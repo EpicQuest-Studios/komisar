@@ -6,6 +6,7 @@ export interface PruneReport {
   assertions: number;
   authRequests: number;
   emailVerifications: number;
+  powChallenges: number;
   registrationInvites: number;
   orphanUsers: number;
   auditEvents: number;
@@ -18,6 +19,7 @@ const emptyReport = (): PruneReport => ({
   assertions: 0,
   authRequests: 0,
   emailVerifications: 0,
+  powChallenges: 0,
   registrationInvites: 0,
   orphanUsers: 0,
   auditEvents: 0,
@@ -97,6 +99,18 @@ export async function pruneExpired(db: Db, at = Date.now()): Promise<PruneReport
         ).changes,
       );
 
+      const powChallenges = Number(
+        (
+          await tx.run(
+            `DELETE FROM pow_challenges
+             WHERE (consumed_at IS NOT NULL AND consumed_at < ?)
+                OR (consumed_at IS NULL AND expires_at < ?)`,
+            dayAgo,
+            dayAgo,
+          )
+        ).changes,
+      );
+
       const registrationInvites = Number(
         (
           await tx.run(
@@ -147,6 +161,7 @@ export async function pruneExpired(db: Db, at = Date.now()): Promise<PruneReport
         assertions,
         authRequests,
         emailVerifications,
+        powChallenges,
         registrationInvites,
         orphanUsers,
         auditEvents,

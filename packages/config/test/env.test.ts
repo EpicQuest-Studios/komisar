@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { envSchema } from "../src/index.js";
+import { envSchema, parsePowProtect, powProtectsGroup } from "../src/index.js";
 
 const base = {
   NODE_ENV: "test",
@@ -70,5 +70,38 @@ describe("authentication foundation environment configuration", () => {
       APP_SUB_PEPPER: "short-pepper-16c",
     });
     expect(shortProdSecrets.success).toBe(false);
+  });
+
+  it("defaults proof-of-work protection to disabled with all flow groups configured", () => {
+    const env = envSchema.parse(base);
+    expect(env.POW_ENABLED).toBe(false);
+    expect(env.POW_DIFFICULTY).toBe(18);
+    expect(env.POW_CHALLENGE_TTL_SECONDS).toBe(300);
+    expect(env.POW_PROTECT).toBe("login,register,recovery,password,email");
+  });
+
+  it("validates POW difficulty, challenge TTL, and protect-list bounds", () => {
+    expect(envSchema.safeParse({ ...base, POW_DIFFICULTY: 7 }).success).toBe(false);
+    expect(envSchema.safeParse({ ...base, POW_DIFFICULTY: 29 }).success).toBe(false);
+    expect(envSchema.parse({ ...base, POW_DIFFICULTY: 20 }).POW_DIFFICULTY).toBe(20);
+    expect(envSchema.safeParse({ ...base, POW_CHALLENGE_TTL_SECONDS: 59 }).success).toBe(false);
+    expect(envSchema.safeParse({ ...base, POW_CHALLENGE_TTL_SECONDS: 3601 }).success).toBe(false);
+    expect(envSchema.safeParse({ ...base, POW_PROTECT: "login,bogus" }).success).toBe(false);
+    expect(envSchema.safeParse({ ...base, POW_PROTECT: ", ," }).success).toBe(false);
+  });
+
+  it("parses POW_PROTECT flow groups case-insensitively without duplicates", () => {
+    expect(parsePowProtect("Login, EMAIL,login")).toEqual(["login", "email"]);
+    expect(() => parsePowProtect("login,nope")).toThrow(/unknown POW_PROTECT flow group/);
+  });
+
+  it("powProtectsGroup respects the master toggle and configured flow groups", () => {
+    const env = envSchema.parse({ ...base, POW_ENABLED: "true", POW_PROTECT: "login,email" });
+    expect(powProtectsGroup(env, "login")).toBe(true);
+    expect(powProtectsGroup(env, "email")).toBe(true);
+    expect(powProtectsGroup(env, "register")).toBe(false);
+    expect(powProtectsGroup(env, "recovery")).toBe(false);
+    expect(powProtectsGroup(env, "password")).toBe(false);
+    expect(powProtectsGroup(envSchema.parse(base), "login")).toBe(false);
   });
 });

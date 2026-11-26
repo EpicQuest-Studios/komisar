@@ -3,11 +3,14 @@ export {
   loadEnv,
   parseAllowedOrigins,
   isOriginAllowed,
+  parsePowProtect,
+  powProtectsGroup,
+  POW_FLOW_GROUPS,
   DEFAULT_ALLOWED_ORIGINS,
   DEFAULT_APP_SUB_PEPPER,
   DEFAULT_CLIENT_SECRET,
 } from "./env.js";
-export type { Env } from "./env.js";
+export type { Env, PowFlowGroup } from "./env.js";
 export {
   normalizeOrigin,
 } from "./domain-verify.js";

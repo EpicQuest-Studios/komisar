@@ -173,6 +173,17 @@ CREATE INDEX IF NOT EXISTS email_verifications_user_idx
 CREATE INDEX IF NOT EXISTS email_verifications_expiry_idx
   ON email_verifications (expires_at);
 
+CREATE TABLE IF NOT EXISTS pow_challenges (
+  id TEXT PRIMARY KEY,
+  challenge TEXT NOT NULL UNIQUE,
+  difficulty INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  consumed_at INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pow_challenges_expiry_idx
+  ON pow_challenges (expires_at);
+
 CREATE TABLE IF NOT EXISTS audit_events (
   id TEXT PRIMARY KEY,
   actor TEXT NOT NULL,
@@ -355,6 +366,17 @@ CREATE INDEX IF NOT EXISTS email_verifications_user_idx
   ON email_verifications (user_id, purpose);
 CREATE INDEX IF NOT EXISTS email_verifications_expiry_idx
   ON email_verifications (expires_at);
+
+CREATE TABLE IF NOT EXISTS pow_challenges (
+  id UUID PRIMARY KEY DEFAULT uuidv7(),
+  challenge TEXT NOT NULL UNIQUE,
+  difficulty INTEGER NOT NULL,
+  expires_at BIGINT NOT NULL,
+  consumed_at BIGINT,
+  created_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pow_challenges_expiry_idx
+  ON pow_challenges (expires_at);
 
 CREATE TABLE IF NOT EXISTS audit_events (
   id UUID PRIMARY KEY DEFAULT uuidv7(),

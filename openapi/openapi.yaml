@@ -19,6 +19,9 @@ info:
     canonical roles, groups, direct assignments, and group-to-role inheritance;
     effective roles and group memberships are minted as non-empty id_token claims,
     and the HTTP-only komisarctl operator CLI consumes this same API surface.
+    Optional Hashcash-style proof-of-work abuse protection (POW_ENABLED) can gate
+    unauthenticated login, registration, recovery, password, and email flows with
+    single-use SHA-256 challenges.
   license:
     name: Apache-2.0
     url: https://www.apache.org/licenses/LICENSE-2.0.txt
@@ -392,6 +395,31 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '403': { description: feature_disabled when email authentication is disabled, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '409': { description: verified email conflict, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/pow/challenge:
+    post:
+      tags: [relying-party]
+      summary: issue a single-use proof-of-work challenge
+      description: >
+        Optional prefetch endpoint for Hashcash-style abuse protection. Clients
+        normally never call this directly: POW-protected endpoints embed a fresh
+        challenge in their 403 pow_required/pow_invalid error envelopes. Solve by
+        finding a decimal nonce with SHA-256('<challenge>.<nonce>') having at least
+        difficulty leading zero bits, then submit '<challengeId>.<nonce>' in the
+        pow field of the protected request. Each challenge is single-use and
+        expires after POW_CHALLENGE_TTL_SECONDS.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '201':
+          description: freshly-issued single-use proof-of-work challenge
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PowChallenge' }
+        '403': { description: feature_disabled when POW_ENABLED=false, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '429': { $ref: '#/components/responses/RateLimited' }
   /v1/token:
     post:
@@ -1101,6 +1129,7 @@ components:
         actor: { type: string, maxLength: 128, description: optional acting-party subject minted as the act.sub id_token claim }
         device_name: { type: string, minLength: 1, maxLength: 128, description: friendly label stored on the newly enrolled credential (register/recover/add only) }
         invite_token: { type: string, description: pki_… single-use registration invite; required only when REGISTRATION_MODE=invite }
+        pow: { type: string, maxLength: 256, description: proof-of-work solution formatted as <challengeId>.<nonce>; required only when POW_ENABLED covers this flow — a 403 pow_required/pow_invalid response embeds a fresh challenge to solve }
       additionalProperties: true
     InlineRecoverInit:
       allOf:
@@ -1135,6 +1164,7 @@ components:
         state: { type: string, maxLength: 512 }
         nonce: { type: string, maxLength: 512 }
         invite_token: { type: string, description: required in invite registration mode }
+        pow: { type: string, maxLength: 256, description: proof-of-work solution formatted as <challengeId>.<nonce>; required only when POW_ENABLED covers this flow — a 403 pow_required/pow_invalid response embeds a fresh challenge to solve }
       additionalProperties: true
     PasswordLoginRequest:
       type: object
@@ -1147,6 +1177,7 @@ components:
         code_challenge: { type: string, minLength: 43, maxLength: 128 }
         state: { type: string, maxLength: 512 }
         nonce: { type: string, maxLength: 512 }
+        pow: { type: string, maxLength: 256, description: proof-of-work solution formatted as <challengeId>.<nonce>; required only when POW_ENABLED covers this flow — a 403 pow_required/pow_invalid response embeds a fresh challenge to solve }
       additionalProperties: true
     PasswordAuthCodeResponse:
       type: object
@@ -1182,6 +1213,7 @@ components:
       required: [email]
       properties:
         email: { type: string, format: email, maxLength: 320 }
+        pow: { type: string, maxLength: 256, description: proof-of-work solution formatted as <challengeId>.<nonce>; required only when POW_ENABLED covers this flow — a 403 pow_required/pow_invalid response embeds a fresh challenge to solve }
     PasswordResetConfirmRequest:
       type: object
       required: [email, token, password]
@@ -1203,6 +1235,7 @@ components:
         sub: { type: string, description: pairwise subject when using RP client credentials }
         client_id: { type: string }
         client_secret: { type: string, format: password }
+        pow: { type: string, maxLength: 256, description: proof-of-work solution; only the unauthenticated resend path is gated when POW_ENABLED covers the email flow — bearer/RP-authenticated starts are exempt }
       additionalProperties: true
     EmailVerifyConfirmRequest:
       type: object
@@ -1226,6 +1259,7 @@ components:
         code_challenge: { type: string, minLength: 43, maxLength: 128, description: base64url S256 PKCE challenge }
         state: { type: string, maxLength: 512 }
         nonce: { type: string, maxLength: 512 }
+        pow: { type: string, maxLength: 256, description: proof-of-work solution formatted as <challengeId>.<nonce>; required only when POW_ENABLED covers this flow — a 403 pow_required/pow_invalid response embeds a fresh challenge to solve }
       additionalProperties: true
     EmailLoginConfirmRequest:
       type: object
@@ -1459,6 +1493,14 @@ components:
       required: [counts]
       properties:
         counts: { $ref: '#/components/schemas/TableCounts' }
+    PowChallenge:
+      type: object
+      required: [challengeId, challenge, difficulty, expiresAt]
+      properties:
+        challengeId: { type: string, description: single-use challenge identifier submitted as '<challengeId>.<nonce>' }
+        challenge: { type: string, description: base64url random challenge string }
+        difficulty: { type: integer, minimum: 8, maximum: 28, description: required leading zero bits in SHA-256('<challenge>.<nonce>') }
+        expiresAt: { type: integer, format: int64, description: epoch milliseconds after which the challenge is invalid }
     Error:
       type: object
       properties:
@@ -1469,6 +1511,9 @@ components:
             code: { type: string }
             message: { type: string }
             requestId: { type: string }
+            pow:
+              $ref: '#/components/schemas/PowChallenge'
+              description: freshly-issued single-use challenge embedded in 403 pow_required/pow_invalid responses so clients can solve and retry without an extra roundtrip
             issues:
               type: array
               items:
@@ -1562,6 +1607,12 @@ components:
               inline_password_reset_endpoint: { type: string }
               inline_email_verify_endpoint: { type: string }
               inline_email_login_endpoint: { type: string }
+              pow_challenge_endpoint: { type: string, description: present only when POW_ENABLED=true }
+              pow_flows:
+                type: array
+                items: { type: string, enum: [login, register, recovery, password, email] }
+                description: flow groups requiring proof-of-work; present only when POW_ENABLED=true
+              pow_difficulty: { type: integer, description: required leading zero bits; present only when POW_ENABLED=true }
               registration_mode: { type: string, enum: [open, invite, closed] }
               rp_id_mode: { type: string, enum: [origin, configured], description: origin uses each redirect_uri hostname as WebAuthn rpId; configured uses the parent RP_ID for RP_ID and its subdomains }
               acr_values_supported:
@@ -1580,7 +1631,7 @@ components:
       description: code expired/consumed, redirect_uri mismatch, or wrong code_verifier
       content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
     Forbidden:
-      description: Origin/header or inline binding mismatch, registration closed, or missing/invalid invite
+      description: Origin/header or inline binding mismatch, registration closed, missing/invalid invite, or pow_required/pow_invalid when proof-of-work protection covers the flow (the error envelope embeds a fresh challenge to solve)
       content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
     Expired:
       description: ceremony request expired

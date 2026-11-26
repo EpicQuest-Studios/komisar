@@ -6,6 +6,41 @@ export const DEFAULT_APP_SUB_PEPPER = "dev-only-change-me-32-bytes-minimum!!";
 export const DEFAULT_ALLOWED_ORIGINS =
   "http://localhost:3000,http://localhost:4000,http://localhost:5173";
 
+/** Abuse-protection flow groups that can independently require proof-of-work. */
+export const POW_FLOW_GROUPS = ["login", "register", "recovery", "password", "email"] as const;
+export type PowFlowGroup = (typeof POW_FLOW_GROUPS)[number];
+
+/** Parse a comma-separated POW_PROTECT list into validated flow groups. */
+export function parsePowProtect(raw: string): PowFlowGroup[] {
+  const seen = new Set<PowFlowGroup>();
+  const out: PowFlowGroup[] = [];
+  for (const part of raw.split(",")) {
+    const value = part.trim().toLowerCase();
+    if (!value) continue;
+    if (!(POW_FLOW_GROUPS as readonly string[]).includes(value)) {
+      throw new Error(`unknown POW_PROTECT flow group: ${value}`);
+    }
+    if (!seen.has(value as PowFlowGroup)) {
+      seen.add(value as PowFlowGroup);
+      out.push(value as PowFlowGroup);
+    }
+  }
+  return out;
+}
+
+/** Return true when proof-of-work is enabled for the given flow group. */
+export function powProtectsGroup(
+  env: Pick<Env, "POW_ENABLED" | "POW_PROTECT">,
+  group: PowFlowGroup,
+): boolean {
+  if (!env.POW_ENABLED) return false;
+  try {
+    return parsePowProtect(env.POW_PROTECT).includes(group);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Parse a comma-separated origin allowlist into canonical normalized origins.
  * Only http/https origins are valid for browser WebAuthn ceremonies.
@@ -61,6 +96,11 @@ export const envSchema = z
     PASSWORD_MIN_LENGTH: z.coerce.number().int().min(8).max(128).default(12),
     EMAIL_VERIFICATION_TTL_SECONDS: z.coerce.number().int().min(60).max(86_400).default(900),
 
+    POW_ENABLED: envBoolean(false),
+    POW_DIFFICULTY: z.coerce.number().int().min(8).max(28).default(18),
+    POW_CHALLENGE_TTL_SECONDS: z.coerce.number().int().min(60).max(3600).default(300),
+    POW_PROTECT: z.string().min(1).default("login,register,recovery,password,email"),
+
     CLIENT_ID: z.string().min(1).default("default"),
     CLIENT_SECRET: z.string().min(8).default(DEFAULT_CLIENT_SECRET),
     APP_SUB_PEPPER: z.string().min(16).default(DEFAULT_APP_SUB_PEPPER),
@@ -95,6 +135,22 @@ export const envSchema = z
         code: "custom",
         path: ["ALLOWED_ORIGINS"],
         message: err instanceof Error ? err.message : "invalid ALLOWED_ORIGINS",
+      });
+    }
+
+    try {
+      if (parsePowProtect(val.POW_PROTECT).length === 0) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["POW_PROTECT"],
+          message: "POW_PROTECT must name at least one flow group",
+        });
+      }
+    } catch (err) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["POW_PROTECT"],
+        message: err instanceof Error ? err.message : "invalid POW_PROTECT",
       });
     }
 

@@ -10,6 +10,7 @@ import type {
   AuthRequestRow,
   AuthorizationCodeRow,
   EmailVerificationRow,
+  PowChallengeRow,
   GroupRow,
   JwksKeyRow,
   PasswordCredentialRow,
@@ -1020,6 +1021,46 @@ export async function consumeEmailVerificationByTokenHash(
   if (!row) return undefined;
   if (!(await consumeEmailVerificationForPurpose(db, row.id, purpose, at))) return undefined;
   return row;
+}
+
+export async function insertPowChallenge(
+  db: Db,
+  input: {
+    id: string;
+    challenge: string;
+    difficulty: number;
+    expiresAt: number;
+    createdAt?: number;
+  },
+): Promise<void> {
+  await db.run(
+    `INSERT INTO pow_challenges (id, challenge, difficulty, expires_at, created_at)
+     VALUES (?, ?, ?, ?, ?)`,
+    input.id,
+    input.challenge,
+    input.difficulty,
+    input.expiresAt,
+    input.createdAt ?? now(),
+  );
+}
+
+export async function getPowChallenge(db: Db, id: string): Promise<PowChallengeRow | undefined> {
+  return db.get<PowChallengeRow>(
+    `SELECT id, challenge, difficulty, expires_at, consumed_at, created_at
+     FROM pow_challenges WHERE id = ?`,
+    id,
+  );
+}
+
+/** Atomically mark a PoW challenge consumed exactly once; races lose. */
+export async function consumePowChallenge(db: Db, id: string, at = now()): Promise<boolean> {
+  const result = await db.run(
+    `UPDATE pow_challenges SET consumed_at = ?
+     WHERE id = ? AND consumed_at IS NULL`,
+    at,
+    id,
+  );
+  return result.changes === 1;
 }
 
 // ── keyset-paginated management queries ─────────────────────────────────────

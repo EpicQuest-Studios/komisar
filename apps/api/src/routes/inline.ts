@@ -47,6 +47,7 @@ import { audit, reqMeta } from "../lib/audit.js";
 import { abortTx, transact } from "../lib/tx.js";
 import { authenticateBearerIdToken } from "../lib/id-token-auth.js";
 import { rateLimitExceeded } from "../lib/route-rate-limit.js";
+import { requirePow } from "../lib/pow.js";
 import type { AuthenticationResponseJSON, RegistrationResponseJSON } from "@simplewebauthn/server";
 
 const err = (code: string, message: string) => ({ error: { code, message } });
@@ -220,6 +221,7 @@ export function inlineRoutes(deps: AppDeps) {
       device_name: z.string().min(1).max(128).optional(),
       revoke_existing: z.boolean().optional(),
       invite_token: z.string().optional(),
+      pow: z.string().max(256).optional(),
     }),
   );
 
@@ -248,6 +250,9 @@ export function inlineRoutes(deps: AppDeps) {
     const failure = initResponseError(c, validation);
     if (failure) return failure;
     if (!("redirectOrigin" in validation)) throw new Error("unreachable");
+
+    const powFailure = await requirePow(deps, c, p.pow, "login");
+    if (powFailure) return powFailure;
 
     const options = await authOptions(deps.env, { rpID: validation.rpID });
     const bind = newBindToken();
@@ -421,6 +426,9 @@ export function inlineRoutes(deps: AppDeps) {
       inviteId = invite.id;
     }
 
+    const powFailure = await requirePow(deps, c, p.pow, "register");
+    if (powFailure) return powFailure;
+
     const userId = uuidv7();
     const options = await regOptions(
       deps.env,
@@ -492,6 +500,9 @@ export function inlineRoutes(deps: AppDeps) {
     if (!user || user.status !== "active") {
       return c.json(err("invalid_code", "code invalid or already used"), 400);
     }
+
+    const powFailure = await requirePow(deps, c, p.pow, "recovery");
+    if (powFailure) return powFailure;
 
     const existingCredentials = (await listCredentialsForUser(deps.db, user.id)).map((credential) => ({
       id: credential.credential_id,
@@ -757,6 +768,9 @@ export function inlineRoutes(deps: AppDeps) {
     if (bearer.status === "invalid") {
       return c.json(err("unauthorized", "invalid bearer id_token"), 401);
     }
+
+    const powFailure = await requirePow(deps, c, p.pow, "login");
+    if (powFailure) return powFailure;
 
     if (bearer.status === "authenticated") {
       const user = bearer.user;

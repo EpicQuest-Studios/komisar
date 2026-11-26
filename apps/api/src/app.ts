@@ -19,6 +19,7 @@ import { inviteRoutes } from "./routes/invites.js";
 import { tokenRoutes } from "./routes/token.js";
 import { emailRoutes } from "./routes/email.js";
 import { passwordRoutes } from "./routes/password.js";
+import { powRoutes } from "./routes/pow.js";
 import { rbacRoutes } from "./routes/rbac.js";
 import { adminRoutes } from "./routes/admin.js";
 import { metricsMiddleware, renderPrometheusMetrics } from "./lib/metrics.js";
@@ -485,6 +486,7 @@ export function buildApp(
   app.route("/", inlineRoutes(runtimeDeps));
   app.route("/", emailRoutes(runtimeDeps));
   app.route("/", passwordRoutes(runtimeDeps));
+  app.route("/", powRoutes(runtimeDeps));
 
   registerErrorHandlers(app);
   return app;

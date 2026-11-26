@@ -24,6 +24,7 @@ import { bodyClientCredentialsValid } from "../lib/body-client-auth.js";
 import { newEmailChallenge, sendEmailChallenge } from "../lib/email-challenges.js";
 import { authenticateBearerIdToken } from "../lib/id-token-auth.js";
 import { rateLimitExceeded } from "../lib/route-rate-limit.js";
+import { requirePow } from "../lib/pow.js";
 import { abortTx, transact } from "../lib/tx.js";
 import { pairwiseSubForUser, resolveUserBySub } from "../lib/user-resolution.js";
 import {
@@ -117,6 +118,9 @@ export function emailRoutes(deps: AppDeps) {
       c.header("retry-after", "600");
       return c.json(err("rate_limited", "too many requests"), 429);
     }
+
+    const powFailure = await requirePow(deps, c, body.pow, "email");
+    if (powFailure) return powFailure;
 
     const user = await getUserByEmail(deps.db, email);
     if (user?.status === "active" && user.email_verified_at !== null) {
@@ -265,6 +269,9 @@ export function emailRoutes(deps: AppDeps) {
     }
 
     if (!target) {
+      const powFailure = await requirePow(deps, c, body.pow, "email");
+      if (powFailure) return powFailure;
+
       const existingOwner = await getUserByEmail(deps.db, email);
       if (existingOwner?.email_verified_at !== null && existingOwner?.email_verified_at !== undefined) {
         return c.json({ ok: true }, 202);

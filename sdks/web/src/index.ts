@@ -26,6 +26,10 @@ async function pkce(): Promise<{ verifier: string; challenge: string }> {
   return { verifier, challenge: b64url(new Uint8Array(digest)) };
 }
 
+import { solvePowChallenge, type PowSolveInfo } from "./pow.js";
+export { sha256Bytes, solvePowChallenge } from "./pow.js";
+export type { PowSolveInfo, SolvePowChallengeOptions } from "./pow.js";
+
 export interface PendingLogin {
   codeVerifier: string;
   state: string;
@@ -191,6 +195,52 @@ function apiError(
   return new KomisarError(json.error?.message || fallback, json.error?.code);
 }
 
+interface PowErrorEnvelope {
+  error?: {
+    code?: string | undefined;
+    pow?:
+      | { challengeId?: string | undefined; challenge?: string | undefined; difficulty?: number | undefined }
+      | undefined;
+  } | undefined;
+}
+
+/**
+ * POST an inline initiation payload, transparently solving and retrying once
+ * when the server demands proof-of-work (pow_required/pow_invalid with an
+ * embedded fresh challenge). Any second failure surfaces to the caller.
+ */
+async function postInlineWithPow(
+  base: string,
+  path: string,
+  body: Record<string, unknown>,
+  opts: InlineBaseOptions,
+  extraHeaders: Record<string, string> = {},
+): Promise<Response> {
+  const url = `${base}${path}`;
+  const send = (pow?: string) =>
+    fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...extraHeaders },
+      body: JSON.stringify(pow === undefined ? body : { ...body, pow }),
+    });
+  const res = await send();
+  if (res.status !== 403) return res;
+  const peek = (await res.clone().json().catch(() => ({}))) as PowErrorEnvelope;
+  const challenge = peek.error?.pow;
+  if (
+    (peek.error?.code !== "pow_required" && peek.error?.code !== "pow_invalid") ||
+    !challenge?.challengeId ||
+    !challenge.challenge ||
+    typeof challenge.difficulty !== "number"
+  ) {
+    return res;
+  }
+  const nonce = await solvePowChallenge(challenge.challenge, challenge.difficulty, {
+    onProgress: opts.onPowProgress,
+  });
+  return send(`${challenge.challengeId}.${nonce}`);
+}
+
 export interface InlineBaseOptions {
   apiUrl: string;
   clientId: string;
@@ -198,6 +248,8 @@ export interface InlineBaseOptions {
   actionContext?: string | undefined;
   actor?: string | undefined;
   deviceName?: string | undefined;
+  /** Progress callback while solving a server-required proof-of-work challenge. */
+  onPowProgress?: ((info: PowSolveInfo) => void) | undefined;
 }
 
 export interface InlineRegisterOptions extends InlineBaseOptions {
@@ -247,20 +299,16 @@ export async function signInInline(opts: InlineBaseOptions): Promise<InlineAuthR
   const redirectUri = opts.redirectUri || `${location.origin}/callback`;
   const { verifier, challenge, state, nonce } = await initPkceSession();
 
-  const optRes = await fetch(`${base}/v1/inline/auth/options`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      client_id: opts.clientId,
-      redirect_uri: redirectUri,
-      code_challenge: challenge,
-      code_challenge_method: "S256",
-      state,
-      nonce,
-      ...(opts.actionContext ? { action_context: opts.actionContext } : {}),
-      ...(opts.actor ? { actor: opts.actor } : {}),
-    }),
-  });
+  const optRes = await postInlineWithPow(base, "/v1/inline/auth/options", {
+    client_id: opts.clientId,
+    redirect_uri: redirectUri,
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+    state,
+    nonce,
+    ...(opts.actionContext ? { action_context: opts.actionContext } : {}),
+    ...(opts.actor ? { actor: opts.actor } : {}),
+  }, opts);
   const optJson = (await optRes.json().catch(() => ({}))) as {
     requestId?: string;
     bindToken?: string;
@@ -313,22 +361,18 @@ export async function registerInline(opts: InlineRegisterOptions): Promise<Inlin
   const redirectUri = opts.redirectUri || `${location.origin}/callback`;
   const { verifier, challenge, state, nonce } = await initPkceSession();
 
-  const optRes = await fetch(`${base}/v1/inline/register/options`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      client_id: opts.clientId,
-      redirect_uri: redirectUri,
-      code_challenge: challenge,
-      code_challenge_method: "S256",
-      state,
-      nonce,
-      ...(opts.actionContext ? { action_context: opts.actionContext } : {}),
-      ...(opts.actor ? { actor: opts.actor } : {}),
-      ...(opts.deviceName ? { device_name: opts.deviceName } : {}),
-      ...(opts.inviteToken ? { invite_token: opts.inviteToken } : {}),
-    }),
-  });
+  const optRes = await postInlineWithPow(base, "/v1/inline/register/options", {
+    client_id: opts.clientId,
+    redirect_uri: redirectUri,
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+    state,
+    nonce,
+    ...(opts.actionContext ? { action_context: opts.actionContext } : {}),
+    ...(opts.actor ? { actor: opts.actor } : {}),
+    ...(opts.deviceName ? { device_name: opts.deviceName } : {}),
+    ...(opts.inviteToken ? { invite_token: opts.inviteToken } : {}),
+  }, opts);
   const optJson = (await optRes.json().catch(() => ({}))) as {
     requestId?: string;
     bindToken?: string;
@@ -383,23 +427,19 @@ export async function recoverInline(opts: InlineRecoverOptions): Promise<InlineA
   const redirectUri = opts.redirectUri || `${location.origin}/callback`;
   const { verifier, challenge, state, nonce } = await initPkceSession();
 
-  const optRes = await fetch(`${base}/v1/inline/recover/options`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      client_id: opts.clientId,
-      redirect_uri: redirectUri,
-      code_challenge: challenge,
-      code_challenge_method: "S256",
-      state,
-      nonce,
-      recovery_code: opts.recoveryCode.trim(),
-      ...(opts.actionContext ? { action_context: opts.actionContext } : {}),
-      ...(opts.actor ? { actor: opts.actor } : {}),
-      ...(opts.deviceName ? { device_name: opts.deviceName } : {}),
-      ...(opts.revokeExisting === false ? { revoke_existing: false } : {}),
-    }),
-  });
+  const optRes = await postInlineWithPow(base, "/v1/inline/recover/options", {
+    client_id: opts.clientId,
+    redirect_uri: redirectUri,
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+    state,
+    nonce,
+    recovery_code: opts.recoveryCode.trim(),
+    ...(opts.actionContext ? { action_context: opts.actionContext } : {}),
+    ...(opts.actor ? { actor: opts.actor } : {}),
+    ...(opts.deviceName ? { device_name: opts.deviceName } : {}),
+    ...(opts.revokeExisting === false ? { revoke_existing: false } : {}),
+  }, opts);
   const optJson = (await optRes.json().catch(() => ({}))) as {
     requestId?: string;
     bindToken?: string;
@@ -457,24 +497,17 @@ export async function addCredentialInline(
   const redirectUri = opts.redirectUri || `${location.origin}/callback`;
   const { verifier, challenge, state, nonce } = await initPkceSession();
 
-  const optRes = await fetch(`${base}/v1/inline/credentials/add/options`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      ...(opts.idToken ? { authorization: `Bearer ${opts.idToken}` } : {}),
-    },
-    body: JSON.stringify({
-      client_id: opts.clientId,
-      redirect_uri: redirectUri,
-      code_challenge: challenge,
-      code_challenge_method: "S256",
-      state,
-      nonce,
-      ...(opts.actionContext ? { action_context: opts.actionContext } : {}),
-      ...(opts.actor ? { actor: opts.actor } : {}),
-      ...(opts.deviceName ? { device_name: opts.deviceName } : {}),
-    }),
-  });
+  const optRes = await postInlineWithPow(base, "/v1/inline/credentials/add/options", {
+    client_id: opts.clientId,
+    redirect_uri: redirectUri,
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+    state,
+    nonce,
+    ...(opts.actionContext ? { action_context: opts.actionContext } : {}),
+    ...(opts.actor ? { actor: opts.actor } : {}),
+    ...(opts.deviceName ? { device_name: opts.deviceName } : {}),
+  }, opts, opts.idToken ? { authorization: `Bearer ${opts.idToken}` } : {});
   const optJson = (await optRes.json().catch(() => ({}))) as {
     requestId?: string;
     bindToken?: string;
@@ -1126,6 +1159,7 @@ export class KomisarLogin extends HTMLElement {
           apiUrl,
           clientId,
           redirectUri,
+          onPowProgress: () => this.#setStatus("Verifying your browser\u2026"),
           ...(inviteToken ? { inviteToken } : {}),
         });
         this.#setStatus("Passkey created.", "ok");
@@ -1142,12 +1176,18 @@ export class KomisarLogin extends HTMLElement {
           clientId,
           redirectUri,
           recoveryCode: code,
+          onPowProgress: () => this.#setStatus("Verifying your browser\u2026"),
         });
         this.#setStatus("Account recovered.", "ok");
         this.#renderInlineRecoveryCodes(result);
       } else {
         this.#setStatus("Waiting for passkey…");
-        const result = await signInInline({ apiUrl, clientId, redirectUri });
+        const result = await signInInline({
+          apiUrl,
+          clientId,
+          redirectUri,
+          onPowProgress: () => this.#setStatus("Verifying your browser\u2026"),
+        });
         this.#setStatus("Approved — signing in…", "ok");
         this.#completeInline(result);
       }

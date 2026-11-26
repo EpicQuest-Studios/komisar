@@ -23,6 +23,11 @@ data:
   API_ORIGIN: http://localhost:3000
   ALLOWED_ORIGINS: http://localhost:3000,http://localhost:4000,http://localhost:5173
   REGISTRATION_MODE: open
+  # Optional proof-of-work abuse protection; the bundled web component solves
+  # challenges transparently. Enable per flow group with POW_PROTECT.
+  # POW_ENABLED: "true"
+  # POW_DIFFICULTY: "18"
+  # POW_PROTECT: login,register,recovery,password,email
   CLIENT_ID: default
   EMAIL_PROVIDER: disabled
   LOG_LEVEL: info

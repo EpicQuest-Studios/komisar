@@ -361,6 +361,10 @@ See [.env.example](.env.example). Important values:
 | `EMAIL_AUTH_ENABLED` | `false` | opt-in email verification and passwordless email OTP login endpoints |
 | `PASSWORD_MIN_LENGTH` | `12` | password length policy, 8-128 characters |
 | `EMAIL_VERIFICATION_TTL_SECONDS` | `900` | email verification/reset/login token lifetime, 60-86400 seconds |
+| `POW_ENABLED` | `false` | opt-in Hashcash-style proof-of-work abuse protection for unauthenticated flows |
+| `POW_DIFFICULTY` | `18` | required leading zero bits in the solution hash, 8-28 (18 ≈ 260k hashes ≈ 0.3-2s client CPU) |
+| `POW_CHALLENGE_TTL_SECONDS` | `300` | single-use challenge lifetime, 60-3600 seconds |
+| `POW_PROTECT` | `login,register,recovery,password,email` | comma-separated flow groups requiring proof-of-work |
 | `CLIENT_ID` | `default` | single relying-party client id |
 | `CLIENT_SECRET` | `dev-client-secret-change-me` | single relying-party client secret; change before production |
 | `APP_SUB_PEPPER` | `dev-only-change-me-32-bytes-minimum!!` | pairwise-subject pepper and JWKS key-encryption secret |
@@ -382,6 +386,7 @@ Primary endpoints:
 - `POST /v1/inline/password/register`, `/login`, `/set`, `/reset/start`, `/reset/confirm` when enabled
 - `POST /v1/inline/email/verify/start` / `POST /v1/inline/email/verify/confirm` when enabled
 - `POST /v1/inline/email/login/start` / `POST /v1/inline/email/login/confirm` when enabled
+- `POST /v1/pow/challenge` when `POW_ENABLED=true`
 - `POST /v1/token`
 - `POST /v1/invites`, `GET /v1/invites`, `DELETE /v1/invites/:inviteId`
 - `POST /v1/roles`, `GET /v1/roles`, `DELETE /v1/roles/:name`
@@ -396,6 +401,24 @@ Primary endpoints:
 - `GET /healthz`, `/readyz`, `/metrics`
 
 The authoritative machine-readable contract is [openapi/openapi.yaml](openapi/openapi.yaml).
+
+## Proof-of-work abuse protection
+
+`POW_ENABLED=true` optionally gates unauthenticated initiation endpoints behind Hashcash-style proof-of-work: clients must find a decimal `nonce` for which `SHA-256("<challenge>.<nonce>")` has at least `POW_DIFFICULTY` leading zero bits, then submit `<challengeId>.<nonce>` in the `pow` field of the request. Verification costs the server a single SHA-256 while solving costs the client roughly `2^difficulty` hashes, which protects scrypt password verification, outbound email quota, and database rows from free abuse.
+
+`POW_PROTECT` selects the protected flow groups:
+
+| Group | Endpoints |
+| --- | --- |
+| `login` | `/v1/inline/auth/options`, `/v1/inline/credentials/add/options` |
+| `register` | `/v1/inline/register/options`, `/v1/inline/password/register` |
+| `recovery` | `/v1/inline/recover/options` |
+| `password` | `/v1/inline/password/login`, `/v1/inline/password/reset/start` |
+| `email` | `/v1/inline/email/login/start`, `/v1/inline/email/verify/start` (unauthenticated resend path only; bearer/RP-authenticated starts are exempt) |
+
+Verify/confirm endpoints are not gated because they require prior state that itself costs proof-of-work to obtain. When a solution is missing or invalid, protected endpoints return `403` with `pow_required`/`pow_invalid` and embed a fresh single-use challenge in the error envelope, so clients solve and retry without an extra roundtrip; `POST /v1/pow/challenge` exists for prefetching and non-SDK clients. Challenges are single-use, expire after `POW_CHALLENGE_TTL_SECONDS`, and are purged by the janitor. The browser SDK solves challenges transparently with a time-sliced solver (the UI never freezes) and `<komisar-login>` shows a "Verifying your browser…" status while solving; `onPowProgress` is available for custom progress UI.
+
+Difficulty tuning: each additional bit doubles client cost. 16 bits is a light deterrent (~65k hashes), 18 is the balanced default, 20+ is heavy and noticeably slow on old phones.
 
 ## Email delivery and verification
 

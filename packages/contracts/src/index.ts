@@ -46,6 +46,8 @@ export const ErrorCodeSchema = z.enum([
   "email_taken",
   "password_too_weak",
   "feature_disabled",
+  "pow_required",
+  "pow_invalid",
   "rate_limited",
   "server_error",
   "internal",
@@ -134,6 +136,18 @@ export const InviteListResponseSchema = z.object({
   nextCursor: z.string().nullable().optional(),
 });
 export type InviteListResponse = z.infer<typeof InviteListResponseSchema>;
+
+/** Public descriptor of a single-use proof-of-work challenge. */
+export const PowChallengeSchema = z.object({
+  challengeId: z.string(),
+  challenge: z.string(),
+  difficulty: z.number().int().min(8).max(28),
+  expiresAt: z.number().int(),
+});
+export type PowChallenge = z.infer<typeof PowChallengeSchema>;
+
+export const PowChallengeResponseSchema = PowChallengeSchema;
+export type PowChallengeResponse = z.infer<typeof PowChallengeResponseSchema>;
 
 export const RbacNameSchema = z
   .string()
@@ -275,6 +289,7 @@ export const EmailVerificationStartRequestSchema = z.object({
   sub: z.string().min(1).max(256).optional(),
   client_id: z.string().min(1).max(256).optional(),
   client_secret: z.string().min(8).max(512).optional(),
+  pow: z.string().max(256).optional(),
 });
 export type EmailVerificationStartRequest = z.infer<typeof EmailVerificationStartRequestSchema>;
 
@@ -304,6 +319,7 @@ const inlinePasswordBase = {
     .regex(/^[A-Za-z0-9_-]{43,128}$/, "code_challenge must be base64url S256"),
   state: z.string().max(512).optional(),
   nonce: z.string().max(512).optional(),
+  pow: z.string().max(256).optional(),
 };
 
 export const InlinePasswordRegisterRequestSchema = z.object({
@@ -363,6 +379,7 @@ export type InlinePasswordSetResponse = z.infer<typeof InlinePasswordSetResponse
 
 export const PasswordResetStartRequestSchema = z.object({
   email: EmailAddressSchema,
+  pow: z.string().max(256).optional(),
 });
 export type PasswordResetStartRequest = z.infer<typeof PasswordResetStartRequestSchema>;
 
@@ -391,6 +408,7 @@ const inlineEmailLoginBase = {
     .regex(/^[A-Za-z0-9_-]{43,128}$/, "code_challenge must be base64url S256"),
   state: z.string().max(512).optional(),
   nonce: z.string().max(512).optional(),
+  pow: z.string().max(256).optional(),
 };
 
 export const InlineEmailLoginStartRequestSchema = z.object({

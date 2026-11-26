@@ -184,9 +184,6 @@ importers:
       '@hono/node-server':
         specifier: ^2.1.8
         version: 2.1.8(hono@4.13.19)
-      '@simplewebauthn/server':
-        specifier: ^14.1.0
-        version: 14.1.0
       '@komisar/config':
         specifier: workspace:*
         version: link:../../packages/config
@@ -202,6 +199,9 @@ importers:
       '@komisar/ratelimit':
         specifier: workspace:*
         version: link:../../packages/ratelimit
+      '@simplewebauthn/server':
+        specifier: ^14.1.0
+        version: 14.1.0
       hono:
         specifier: ^4.13.19
         version: 4.13.19
@@ -315,6 +315,9 @@ importers:
       typescript:
         specifier: ^7.0.2
         version: 7.0.2
+      vitest:
+        specifier: ^5.1.0
+        version: 5.1.0(@types/node@26.6.6)(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.23.15))
 
 packages:
 
