@@ -132,7 +132,7 @@ subjects with live sessions:
   session recorded to detect revocations and new-device enrollments.
 - `GET /v1/users?status=<status>` / the full `GET /v1/users` inventory →
   per-user `status` descriptor for lifecycle checks (see
-  [disabled vs. erased](#disabled-vs-erased-users) below).
+  [disabled vs. erased](#5-disabled-vs-erased-users) below).
 - `GET /v1/users/{sub}/roles`, `GET /v1/users/{sub}/groups` → authorization
   drift against session-cached claims.
 
@@ -229,6 +229,440 @@ A defensible default for a new integration:
    anything the audit filters missed.
 5. `auth_time` + `acr` checks inlined at sensitive endpoints instead of a
    blanket session trust.
+
+## Application session lifecycle
+
+The checklist above is policy; this section is the concrete machinery. Every
+relying-party backend implements the same four phases around its own session
+store — creation, expiration, logout, and revocation. Komisar is contacted
+only twice: at exchange time (`POST /v1/token`) and by the server-to-server
+revocation pollers. Everything else is local.
+
+```mermaid
+sequenceDiagram
+    participant UA as Browser
+    participant RP as Your backend
+    participant SS as Session store
+    participant K as Komisar
+
+    Note over RP,SS: Phase 1 — session creation
+    UA->>RP: POST /api/exchange { code, codeVerifier, nonce }
+    RP->>K: POST /v1/token (code + code_verifier + client credentials)
+    K-->>RP: 120 s ES256 id_token
+    RP->>RP: verify signature, iss, aud, exp, nonce; reject replayed jti
+    RP->>SS: insert record, indexed by sessionId and sub
+    RP-->>UA: Set-Cookie: app_session=…; HttpOnly; Secure; SameSite=Lax
+
+    Note over RP,SS: Phase 2 — expiration (per request + sweeper)
+    UA->>RP: request with session cookie
+    RP->>SS: load by sessionId
+    alt expired (idle or absolute) or missing
+        RP->>SS: delete record
+        RP-->>UA: 401 + expired cookie
+    else valid
+        RP->>SS: lastSeenAt=now; expiresAt=now+idleTTL (capped)
+        RP-->>UA: 200
+    end
+
+    Note over RP,SS: Phase 3 — logout
+    UA->>RP: POST /api/logout · POST /api/logout-all
+    RP->>SS: delete this sessionId · delete all records for sub
+    RP-->>UA: 200 + expired cookie
+
+    Note over RP,K: Phase 4 — revocation (server-to-server triggers)
+    loop every 30–120 s
+        RP->>K: GET /v1/audit (Authorization: Bearer OPERATOR_TOKEN)
+        K-->>RP: user.erased / credential.revoked / account.recovered / password.reset
+        RP->>SS: revokeSessionsForSub(target)
+    end
+    loop every 5–15 min
+        RP->>K: GET /v1/users/resolve?identifier=<sub> (+ /v1/users/{sub}/credentials)
+        K-->>RP: 200, or 404 once erased
+        RP->>SS: revokeSessionsForSub(sub) on 404 / drift
+    end
+    Note over RP: local admin or user-initiated credential revocation /<br/>password change calls revokeSessionsForSub(sub) directly
+```
+
+### The session record and its two indexes
+
+One record per live session, keyed primarily by the opaque `sessionId` carried
+in the cookie and secondarily by `sub` so that sign-out-everywhere and
+revocation can find every session a subject holds:
+
+```typescript
+interface SessionRecord {
+  sessionId: string;         // >=256-bit opaque id — the cookie value itself
+  sub: string;               // pairwise subject from the verified id_token
+  authTime: number;          // id_token auth_time (epoch ms) — step-up checks
+  issuedJti: string;         // id_token jti — correlates to Komisar assertions
+  createdAt: number;         // epoch ms
+  lastSeenAt: number;        // epoch ms of last authenticated request
+  expiresAt: number;         // sliding idle deadline, touched per request
+  absoluteExpiresAt: number; // hard deadline, fixed at creation
+}
+
+// Redis:  SET sess:<sessionId> <record>  +  SADD sess:by-sub:<sub> <sessionId>
+// SQL:    sessions table, PRIMARY KEY (session_id), INDEX (sub)
+interface SessionStore {
+  put(record: SessionRecord): void;
+  get(sessionId: string): SessionRecord | undefined;
+  remove(sessionId: string): void;
+  removeAllForSub(sub: string, exceptSessionId?: string): number;
+  sweepExpired(now: number): number; // periodic cleanup
+  liveSubs(): string[];              // feeds the re-check reconciler
+}
+```
+
+A minimal in-memory implementation (what the demo RP and `examples/backends`
+approximate; swap for Redis/SQL in production):
+
+```typescript
+class InMemorySessionStore implements SessionStore {
+  private byId = new Map<string, SessionRecord>();
+  private bySub = new Map<string, Set<string>>();
+
+  put(record: SessionRecord): void {
+    this.byId.set(record.sessionId, record);
+    const ids = this.bySub.get(record.sub) ?? new Set<string>();
+    ids.add(record.sessionId);
+    this.bySub.set(record.sub, ids);
+  }
+
+  get(sessionId: string) {
+    return this.byId.get(sessionId);
+  }
+
+  remove(sessionId: string): void {
+    const record = this.byId.get(sessionId);
+    if (!record) return;
+    this.byId.delete(sessionId);
+    const ids = this.bySub.get(record.sub);
+    if (!ids) return;
+    ids.delete(sessionId);
+    if (ids.size === 0) this.bySub.delete(record.sub);
+  }
+
+  removeAllForSub(sub: string, exceptSessionId?: string): number {
+    let removed = 0;
+    for (const id of [...(this.bySub.get(sub) ?? [])]) {
+      if (id === exceptSessionId) continue;
+      this.remove(id);
+      removed += 1;
+    }
+    return removed;
+  }
+
+  sweepExpired(now: number): number {
+    let removed = 0;
+    for (const r of [...this.byId.values()]) {
+      if (now >= r.expiresAt || now >= r.absoluteExpiresAt) {
+        this.remove(r.sessionId);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  liveSubs(): string[] {
+    return [...this.bySub.keys()];
+  }
+}
+```
+
+### Phase 1 — session creation (`POST /api/exchange`)
+
+The browser completes an inline ceremony and POSTs
+`{ code, codeVerifier, nonce }` to your callback handler. The handler runs
+steps 3–5 of the [ownership boundary](#the-five-step-ownership-boundary) —
+exchange, verify, establish session:
+
+```typescript
+import { randomBytes } from "node:crypto";
+import { createRemoteJWKSet, jwtVerify } from "jose";
+
+const IDLE_TTL_MS = 30 * 60 * 1000;          // sliding idle window
+const ABSOLUTE_TTL_MS = 12 * 60 * 60 * 1000; // hard cap from creation
+const SESSION_COOKIE = "app_session";
+const JWKS = createRemoteJWKSet(new URL(`${API_URL}/.well-known/jwks.json`));
+const sessions = new InMemorySessionStore();
+const usedJti = new Map<string, number>();   // jti -> drop-after (epoch ms)
+
+// POST /api/exchange — body: { code, codeVerifier, nonce }
+async function handleExchange(req, res) {
+  const { code, codeVerifier, nonce } = await readJson(req);
+
+  // POST /v1/token — consumes the single-use code atomically.
+  // 401 invalid_client on bad credentials; 400 invalid_grant on an
+  // expired/consumed code, redirect_uri mismatch, or wrong code_verifier.
+  const tokenRes = await fetch(`${API_URL}/v1/token`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      grant_type: "authorization_code",
+      code,
+      client_id: CLIENT_ID,
+      client_secret: CLIENT_SECRET,
+      redirect_uri: REDIRECT_URI,
+      code_verifier: codeVerifier,
+    }),
+  });
+  const body = await tokenRes.json();
+  if (!tokenRes.ok || !body.id_token) {
+    return sendJson(res, 401, { error: "token exchange failed" });
+  }
+
+  // ES256 signature (kid -> JWKS), iss === API_ORIGIN, aud === CLIENT_ID,
+  // and exp — jwtVerify enforces all of them. The token lives 120 s.
+  const { payload } = await jwtVerify(body.id_token, JWKS, {
+    issuer: API_URL,
+    audience: CLIENT_ID,
+    algorithms: ["ES256"],
+  });
+  if (payload.nonce !== nonce) {
+    return sendJson(res, 400, { error: "nonce mismatch" });
+  }
+
+  // jti replay check: each assertion may mint at most one session. The set
+  // only needs to outlive the token (~10 min); Komisar records the same jti
+  // in its assertions table.
+  if (typeof payload.jti !== "string" || usedJti.has(payload.jti)) {
+    return sendJson(res, 409, { error: "assertion already used" });
+  }
+  usedJti.set(payload.jti, Date.now() + 10 * 60_000);
+
+  const now = Date.now();
+  const record: SessionRecord = {
+    sessionId: randomBytes(32).toString("base64url"), // 256-bit opaque id
+    sub: payload.sub as string,
+    authTime: Number(payload.auth_time) * 1000,       // JWT seconds -> ms
+    issuedJti: payload.jti,
+    createdAt: now,
+    lastSeenAt: now,
+    expiresAt: now + IDLE_TTL_MS,
+    absoluteExpiresAt: now + ABSOLUTE_TTL_MS,
+  };
+  sessions.put(record);
+  sendJson(res, 200, { ok: true }, {
+    "set-cookie":
+      `${SESSION_COOKIE}=${record.sessionId}; Path=/; HttpOnly; Secure; SameSite=Lax`,
+  });
+}
+```
+
+Notes on the cookie:
+
+- **`HttpOnly`** — the session id must never be readable from JS; XSS then
+  cannot exfiltrate it.
+- **`Secure`** — omit it only for plain-HTTP localhost development (the Node
+  example sets it conditionally on the request protocol).
+- **`SameSite=Lax`** — the cookie rides top-level navigations but not cross-site
+  subrequests; combined with a JSON-only API this is usually sufficient CSRF
+  protection. If you accept cross-origin POSTs, add an explicit CSRF token.
+- The cookie value *is* the session id — a ≥256-bit CSPRNG string, not a JWT
+  and not the `id_token`. There is nothing to verify client-side; the store
+  lookup *is* the check.
+
+### Phase 2 — expiration: sliding idle TTL under an absolute cap
+
+Two deadlines live on every record. `expiresAt` slides forward on each
+authenticated request (idle eviction); `absoluteExpiresAt` never moves (hard
+cap — sliding must not extend past it). A request fails either check → the
+record is deleted, the cookie is expired, and the response is `401`:
+
+```typescript
+// Per-request gate in front of protected handlers.
+function loadSession(req, res): SessionRecord | null {
+  const sid = cookies(req)[SESSION_COOKIE];
+  const record = sid ? sessions.get(sid) : undefined;
+  if (!record) return null; // unknown / already revoked / evicted
+
+  const now = Date.now();
+  if (now >= record.expiresAt || now >= record.absoluteExpiresAt) {
+    sessions.remove(record.sessionId);
+    res.setHeader(
+      "set-cookie",
+      `${SESSION_COOKIE}=; Path=/; HttpOnly; Max-Age=0`,
+    );
+    return null; // caller responds 401
+  }
+
+  record.lastSeenAt = now;
+  // Slide the idle deadline, but never beyond the absolute cap.
+  record.expiresAt = Math.min(now + IDLE_TTL_MS, record.absoluteExpiresAt);
+  sessions.put(record);
+  return record;
+}
+
+// GET /api/me — the same shape as examples/backends:
+function handleMe(req, res) {
+  const session = loadSession(req, res);
+  if (!session) return sendJson(res, 401, { error: "not signed in" });
+  sendJson(res, 200, { sub: session.sub, authTime: session.authTime });
+}
+
+// Periodic cleanup so expired records cannot linger between requests
+// (harmless for correctness; keeps the store and the sub index small):
+setInterval(() => sessions.sweepExpired(Date.now()), 60_000).unref();
+```
+
+### Phase 3 — logout: this device, and sign-out-everywhere
+
+Both flavors are pure session-store operations:
+
+```typescript
+// POST /api/logout — delete only the calling session.
+function handleLogout(req, res) {
+  const sid = cookies(req)[SESSION_COOKIE];
+  if (sid) sessions.remove(sid);
+  sendJson(res, 200, { ok: true }, {
+    "set-cookie": `${SESSION_COOKIE}=; Path=/; HttpOnly; Max-Age=0`,
+  });
+}
+
+// POST /api/logout-all — delete every session indexed under this sub.
+function handleLogoutAll(req, res) {
+  const session = loadSession(req, res);
+  if (!session) return sendJson(res, 401, { error: "not signed in" });
+  sessions.removeAllForSub(session.sub);
+  sendJson(res, 200, { ok: true }, {
+    "set-cookie": `${SESSION_COOKIE}=; Path=/; HttpOnly; Max-Age=0`,
+  });
+}
+```
+
+**There is no Komisar logout call to make.** Komisar holds no application
+session and minted only a 120-second assertion that is already dead by the
+time logout matters — there is no `/v1/logout` and nothing server-side to
+invalidate. Deleting local records *is* the logout.
+
+### Phase 4 — revocation: `revokeSessionsForSub` and its triggers
+
+One function backs every eviction path. Keep it boring — the interesting part
+is where it gets called from:
+
+```typescript
+function revokeSessionsForSub(
+  sub: string,
+  reason: string,
+  exceptSessionId?: string,
+): number {
+  const removed = sessions.removeAllForSub(sub, exceptSessionId);
+  if (removed > 0) {
+    console.log(`revoked ${removed} session(s) for sub (${reason})`);
+  }
+  return removed;
+}
+```
+
+**(a) Audit-driven eviction.** Poll `GET /v1/audit` with
+`Authorization: Bearer $OPERATOR_TOKEN` — server-to-server only, never expose
+the operator token to browsers. Events are `(created_at, id)` keyset-paginated
+newest-first with inclusive epoch-millisecond `from`/`to` bounds; overlap the
+window slightly and dedupe by event `id` (or keep `nextCursor` between polls):
+
+```typescript
+const REVOKING_ACTIONS = new Set([
+  "user.erased",        // operator erased the account — evict everything
+  "credential.revoked", // operator removed a passkey — evict or step-up
+  "account.recovered",  // recovery rotated credentials — evict other sessions
+  "password.reset",     // classic sign-out-everywhere signal
+]);
+const seenEvents = new Set<string>(); // bounded; ids are uuidv7, prune by size
+let auditSince = Date.now();
+
+async function pollAuditEvents(): Promise<void> {
+  const url = new URL(`${API_URL}/v1/audit`);
+  url.searchParams.set("from", String(auditSince - 5_000)); // 5 s overlap
+  url.searchParams.set("limit", "500");
+  const res = await fetch(url, {
+    headers: { authorization: `Bearer ${OPERATOR_TOKEN}` },
+  });
+  if (!res.ok) return;
+  auditSince = Date.now();
+  const { events } = await res.json(); // {id, actor, action, target, createdAt}
+  for (const event of events) {
+    if (seenEvents.has(event.id)) continue; // dedupe the overlap window
+    seenEvents.add(event.id);
+    if (typeof event.target !== "string") continue;
+    if (!REVOKING_ACTIONS.has(event.action)) continue;
+    // Account-level events carry the bare pairwise sub; RBAC events carry
+    // "user:<sub> role:<name>" — parse the prefix to cover both shapes.
+    const sub = /^user:(\S+)/.exec(event.target)?.[1] ?? event.target;
+    revokeSessionsForSub(sub, `audit:${event.action}`);
+  }
+}
+setInterval(pollAuditEvents, 60_000).unref();
+```
+
+**(b) Periodic subject re-check.** The audit feed only carries what Komisar
+recorded as an event; a slower reconciler re-resolves each live `sub` so that
+anything missed — and hard states like erasure — still bound existing
+sessions:
+
+```typescript
+async function recheckLiveSubs(): Promise<void> {
+  const headers = { authorization: `Bearer ${OPERATOR_TOKEN}` };
+  for (const sub of sessions.liveSubs()) {
+    // Cheap existence check: 404 once the user is erased.
+    const res = await fetch(
+      `${API_URL}/v1/users/resolve?identifier=${encodeURIComponent(sub)}`,
+      { headers },
+    );
+    if (res.status === 404) {
+      revokeSessionsForSub(sub, "recheck:resolve-404");
+      continue;
+    }
+    // Deeper drift check: compare the credential inventory against what the
+    // session recorded; 404 means the sub is gone.
+    const creds = await fetch(
+      `${API_URL}/v1/users/${encodeURIComponent(sub)}/credentials`,
+      { headers },
+    );
+    if (creds.status === 404) {
+      revokeSessionsForSub(sub, "recheck:credentials-404");
+      continue;
+    }
+    const { credentials } = await creds.json();
+    // …diff credentials[].credentialId against your session-cached set and
+    // evict on policy-violating drift.
+  }
+}
+setInterval(recheckLiveSubs, 5 * 60_000).unref();
+```
+
+`resolve` intentionally omits lifecycle `status` — to honor disabled accounts,
+page `GET /v1/users?status=active` and diff against `liveSubs()` as described
+in [disabled vs. erased users](#5-disabled-vs-erased-users).
+
+**(c) Local triggers.** When *your own application* initiates the credential
+change — an admin console or a user-facing "remove this passkey" / "change
+password" flow — revoke immediately rather than waiting for the next audit
+poll:
+
+```typescript
+// Admin/user "remove this passkey": DELETE the credential in Komisar, then
+// drop the subject's sessions in the same handler.
+async function handleLocalCredentialRevoke(sub: string, credentialId: string) {
+  const res = await fetch(
+    `${API_URL}/v1/users/${encodeURIComponent(sub)}` +
+      `/credentials/${encodeURIComponent(credentialId)}`,
+    { method: "DELETE", headers: { authorization: `Bearer ${OPERATOR_TOKEN}` } },
+  );
+  if (res.ok || res.status === 404) {
+    revokeSessionsForSub(sub, "local:credential-revoked");
+  }
+}
+
+// A password change the *current* user just proved themselves through should
+// evict every other session but keep this one:
+//   revokeSessionsForSub(sub, "local:password-changed", current.sessionId);
+```
+
+Wire the same function into `DELETE /v1/users/{sub}` proxying (erasure must
+evict everything immediately) and any local "deactivate account" path. With
+all three triggers sharing `revokeSessionsForSub`, Komisar-side state changes
+and local policy decisions converge on one code path — which is the whole
+point of keeping the sub index.
 
 ## Related documents
 

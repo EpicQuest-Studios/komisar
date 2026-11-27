@@ -56,6 +56,26 @@ dependencies listed there.
    cookie plus an in-memory claims map; use your real session store in
    production.
 
+## From example to production: the session lifecycle
+
+The examples intentionally keep sessions minimal — an in-memory map with no
+expiry. Production backends need the full four-phase lifecycle described in
+[docs/architecture-and-sessions.md — Application session
+lifecycle](../../docs/architecture-and-sessions.md#application-session-lifecycle):
+creation, expiration, logout, and revocation. The example endpoints map onto
+it directly:
+
+| Example endpoint | Production counterpart |
+| ---------------- | ---------------------- |
+| `POST /api/exchange` | Phase 1 — after `POST /v1/token` + ES256 `id_token` verification (`iss`, `aud`, `exp`, `nonce`, `jti` replay check), store a session record `{ sessionId, sub, authTime, issuedJti, createdAt, lastSeenAt, expiresAt, absoluteExpiresAt }` indexed by both `sessionId` and `sub`, and set an `HttpOnly`/`Secure`/`SameSite=Lax` cookie carrying a ≥256-bit opaque `sessionId`. |
+| `GET /api/me` | Phase 2 — the per-request lookup: reject when past the sliding idle TTL (`expiresAt`) or the absolute TTL (`absoluteExpiresAt`), delete the expired record, expire the cookie, and return `401`; otherwise slide `expiresAt` forward. A periodic sweeper removes expired records between requests. |
+| `POST /api/logout` | Phase 3 — delete only the current `sessionId` and expire the cookie. A `POST /api/logout-all` variant deletes *every* record indexed under the session's `sub` (sign-out everywhere). No Komisar call is needed — Komisar holds no application session. |
+| — | Phase 4 — `revokeSessionsForSub(sub)` driven by a `GET /v1/audit` poller (`Authorization: Bearer $OPERATOR_TOKEN`; `user.erased`, `credential.revoked`, `account.recovered`, `password.reset`), periodic `GET /v1/users/resolve?identifier=<sub>` / `GET /v1/users/{sub}/credentials` re-checks of live subs, and local admin/user-initiated credential revocation or password changes. |
+
+The `sub` index is what makes the last row possible: every eviction path —
+operator action seen in the audit feed, a `404` re-check, or a local policy
+decision — converges on deleting all sessions for one pairwise subject.
+
 ## Do not use redirect-based OIDC auto-discovery libraries
 
 Komisar deliberately **omits `authorization_endpoint`** from
