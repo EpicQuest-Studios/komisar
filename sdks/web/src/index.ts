@@ -583,6 +583,140 @@ export async function addCredentialInline(
   };
 }
 
+// ── Self-Service Account Management (bearer id_token) ──────────────────
+
+export interface AccountRequestOptions {
+  apiUrl: string;
+  /**
+   * ES256 id_token whose pairwise `sub` is the account being managed. Destructive
+   * calls (revoke, rotate, erase) additionally require a fresh `auth_time`
+   * claim (≤ 15 minutes old), so complete a fresh sign-in first; the server
+   * answers `403 reauth_required` when the token is too old.
+   */
+  idToken: string;
+}
+
+export interface AccountCredentialDescriptor {
+  credentialId: string;
+  deviceName: string | null;
+  transports: string[];
+  aaguid: string | null;
+  backupEligible: boolean | null;
+  backupState: boolean | null;
+  createdAt: number;
+  lastUsedAt: number | null;
+}
+
+export interface AccountCredentialsResponse {
+  sub: string;
+  username: string | null;
+  email: string | null;
+  emailVerified: boolean;
+  hasPassword: boolean;
+  credentials: AccountCredentialDescriptor[];
+}
+
+export interface RevokeCredentialResponse {
+  ok: true;
+  remainingCredentials: number;
+}
+
+export interface RotateRecoveryCodesResponse {
+  /** Exactly ten fresh single-use pkr-… codes — returned once, then never again. */
+  recoveryCodes: string[];
+}
+
+export interface EraseAccountResponse {
+  ok: true;
+  erased: true;
+}
+
+async function accountFetch(
+  opts: AccountRequestOptions,
+  method: "GET" | "POST" | "DELETE",
+  path: string,
+): Promise<Response> {
+  const base = opts.apiUrl.replace(/\/$/, "");
+  return fetch(`${base}${path}`, {
+    method,
+    headers: { authorization: `Bearer ${opts.idToken}` },
+  });
+}
+
+/** List the signed-in account's passkeys plus username/email/password metadata. */
+export async function getAccountCredentials(
+  opts: AccountRequestOptions,
+): Promise<AccountCredentialsResponse> {
+  const res = await accountFetch(opts, "GET", "/v1/inline/account/credentials");
+  const json = (await res.json().catch(() => ({}))) as AccountCredentialsResponse & {
+    error?: { message?: string; code?: string };
+  };
+  if (!res.ok || typeof json.sub !== "string" || !Array.isArray(json.credentials)) {
+    throw apiError(json, "Failed to load account credentials");
+  }
+  return json;
+}
+
+/**
+ * Revoke one of the signed-in account's own passkeys. Requires a fresh
+ * `auth_time` (≤ 15 min). Fails with `last_credential` (409) when the target
+ * is the account's final sign-in method — add another credential or delete
+ * the account instead.
+ */
+export async function revokeAccountCredential(
+  opts: AccountRequestOptions & { credentialId: string },
+): Promise<RevokeCredentialResponse> {
+  const res = await accountFetch(
+    opts,
+    "DELETE",
+    `/v1/inline/account/credentials/${encodeURIComponent(opts.credentialId)}`,
+  );
+  const json = (await res.json().catch(() => ({}))) as RevokeCredentialResponse & {
+    error?: { message?: string; code?: string };
+  };
+  if (!res.ok || json.ok !== true) {
+    throw apiError(json, "Failed to revoke passkey");
+  }
+  return json;
+}
+
+/**
+ * Replace all of the account's recovery codes with ten fresh pkr-… codes.
+ * Requires a fresh `auth_time` (≤ 15 min). The new codes are returned exactly
+ * once — show them to the user immediately; they cannot be fetched again.
+ */
+export async function rotateRecoveryCodes(
+  opts: AccountRequestOptions,
+): Promise<RotateRecoveryCodesResponse> {
+  const res = await accountFetch(opts, "POST", "/v1/inline/account/recovery-codes/rotate");
+  const json = (await res.json().catch(() => ({}))) as RotateRecoveryCodesResponse & {
+    error?: { message?: string; code?: string };
+  };
+  if (!res.ok || !Array.isArray(json.recoveryCodes)) {
+    throw apiError(json, "Failed to rotate recovery codes");
+  }
+  return json;
+}
+
+/**
+ * Permanently erase the signed-in account (GDPR Art. 17): the user row,
+ * passkeys, password credential, recovery codes, email verification rows, and
+ * RBAC assignments are deleted. Requires a fresh `auth_time` (≤ 15 min) and is
+ * irreversible — clear the RP session afterwards.
+ */
+export async function deleteAccount(
+  opts: AccountRequestOptions,
+): Promise<EraseAccountResponse> {
+  const res = await accountFetch(opts, "DELETE", "/v1/inline/account");
+  const json = (await res.json().catch(() => ({}))) as EraseAccountResponse & {
+    error?: { message?: string; code?: string };
+  };
+  if (!res.ok || json.ok !== true || json.erased !== true) {
+    throw apiError(json, "Failed to erase account");
+  }
+  return json;
+}
+
 // ── <komisar-login> Inline-First Custom Element ────────────────────────
 
 // Shield mark used only when integrators opt into the show-badge attribution.

@@ -10,6 +10,7 @@ import {
 } from "@komisar/contracts";
 import {
   hashPassword,
+  needsPasswordRehash,
   normalizeEmail,
   normalizeUsername,
   sha256,
@@ -31,6 +32,7 @@ import {
   insertEmailVerification,
   insertUser,
   revokePendingAuthStateForUser,
+  updatePasswordHash,
   updateUserUsername,
   upsertPasswordCredential,
   type Db,
@@ -45,6 +47,7 @@ import { rateLimitExceeded } from "../lib/route-rate-limit.js";
 import { requirePow } from "../lib/pow.js";
 import { abortTx, transact } from "../lib/tx.js";
 import { pairwiseSubForUser, resolveUserBySub } from "../lib/user-resolution.js";
+import { emitSecurityEvent } from "../lib/webhooks.js";
 import {
   mintAuthorizationCode,
   redirectWithCode,
@@ -349,6 +352,10 @@ export function passwordRoutes(deps: AppDeps) {
       return c.json(err("invalid_credentials", "invalid username, email, or password"), 401);
     }
 
+    const upgradedHash =
+      credential && needsPasswordRehash(credential.password_hash)
+        ? await hashPassword(body.password)
+        : null;
     const ctx: InlineCtx = {
       redirectUri: body.redirect_uri,
       state: body.state,
@@ -358,6 +365,7 @@ export function passwordRoutes(deps: AppDeps) {
     const result = await transact(deps.db, async (tx) => {
       const freshUser = await getUserById(tx, user.id);
       if (!freshUser || freshUser.status !== "active") abortTx("invalid_credentials");
+      if (upgradedHash) await updatePasswordHash(tx, user.id, upgradedHash);
       const grant = await insertPasswordAuthorizationGrant(tx, {
         user: freshUser,
         kind: "password_login",
@@ -555,6 +563,11 @@ export function passwordRoutes(deps: AppDeps) {
     if ("error" in result) {
       return c.json(err("invalid_code", "password reset code is invalid or expired"), 400);
     }
+    void emitSecurityEvent(deps, {
+      type: "password.reset",
+      sub: result.sub,
+      actor: `user:${result.sub}`,
+    });
     return c.json({ ok: true, password_reset: true });
   });
 

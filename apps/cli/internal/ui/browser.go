@@ -136,6 +136,11 @@ func (m Model) loadUserDetailCmd(user client.User) tea.Cmd {
 	return func() tea.Msg {
 		msg := userDetailLoadedMsg{sub: user.Sub}
 		var err error
+		msg.user, err = api.GetUser(context.Background(), user.Sub)
+		if err != nil {
+			msg.err = err
+			return msg
+		}
 		var credentials client.CredentialList
 		credentials, err = api.ListCredentials(context.Background(), user.Sub)
 		if err != nil {
@@ -384,6 +389,18 @@ func (m Model) updateKeys(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	case "c":
 		return m.openCreateInput()
+	case "v":
+		if m.view == viewUsers {
+			row := m.selectedRow()
+			if row == nil {
+				return m, nil
+			}
+			user, ok := row.item.(client.User)
+			if !ok {
+				return m, nil
+			}
+			return m.openVerifyEmailInput(user, modalNone)
+		}
 	case "d":
 		return m.openDeleteConfirm()
 	case "a":
@@ -670,7 +687,7 @@ func (m Model) hintLine() string {
 		hints = "enter inspect · a attach role · x detach role · c create group · d delete group · / filter · n/b page · p profile · ? help"
 	}
 	if m.view == viewUsers {
-		hints = "enter inspector · / filter · s/o sort/order · n/b page · d GDPR erase · p profile · r refresh · ? help"
+		hints = "enter inspector · v verify email · / filter · s/o sort/order · n/b page · d GDPR erase · p profile · r refresh · ? help"
 	}
 	return m.st.footerDim.Render(padRight(" "+hints, m.width))
 }

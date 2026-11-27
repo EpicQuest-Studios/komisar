@@ -339,6 +339,25 @@ func usersCommand(ctx context.Context, api client.OperatorAPI, action string, ar
 			fmt.Sprintf("emailVerified: %t", user.EmailVerified),
 		}, "\n")
 		return commandResult{payload: user, human: human}, nil
+	case "get":
+		if err := expectArgs(args, 1, "users get <sub>"); err != nil {
+			return commandResult{}, err
+		}
+		user, err := api.GetUser(ctx, args[0])
+		if err != nil {
+			return commandResult{}, err
+		}
+		human := strings.Join([]string{
+			"sub: " + user.Sub,
+			"username: " + stringPtr(user.Username),
+			"email: " + stringPtr(user.Email),
+			fmt.Sprintf("emailVerified: %t", user.EmailVerified),
+			"status: " + user.Status,
+			fmt.Sprintf("hasPassword: %t", user.HasPassword),
+			fmt.Sprintf("passkeyCount: %d", user.PasskeyCount),
+			fmt.Sprintf("createdAt: %d", user.CreatedAt),
+		}, "\n")
+		return commandResult{payload: user, human: human}, nil
 	case "credentials":
 		if err := expectArgs(args, 1, "users credentials <user>"); err != nil {
 			return commandResult{}, err
@@ -387,6 +406,34 @@ func usersCommand(ctx context.Context, api client.OperatorAPI, action string, ar
 			return commandResult{}, err
 		}
 		return commandResult{payload: set, human: "password set for user: " + set.Sub}, nil
+	case "verify-email":
+		if err := expectArgs(args, 0, "users verify-email --sub <sub> [--email <email>]"); err != nil {
+			return commandResult{}, err
+		}
+		sub := values["sub"]
+		if sub == "" {
+			return commandResult{}, &usageError{"missing --sub; expected: users verify-email --sub <sub> [--email <email>]"}
+		}
+		email := values["email"]
+		if email == "" {
+			user, err := api.GetUser(ctx, sub)
+			if err != nil {
+				return commandResult{}, err
+			}
+			if user.Email != nil {
+				email = *user.Email
+			}
+			if email == "" {
+				return commandResult{}, &usageError{"missing --email; the user has no stored email address to verify"}
+			}
+		}
+		if err := api.StartEmailVerification(ctx, client.EmailVerifyStartRequest{Sub: sub, Email: email}); err != nil {
+			return commandResult{}, err
+		}
+		return commandResult{
+			payload: map[string]any{"ok": true, "sub": sub, "email": email},
+			human:   fmt.Sprintf("email verification started: %s -> %s", email, sub),
+		}, nil
 	case "erase":
 		if err := expectArgs(args, 1, "users erase <user>"); err != nil {
 			return commandResult{}, err
@@ -400,7 +447,69 @@ func usersCommand(ctx context.Context, api client.OperatorAPI, action string, ar
 		}
 		return commandResult{payload: map[string]any{"ok": true, "sub": user.Sub}, human: "user erased: " + user.Sub}, nil
 	}
-	return commandResult{}, &usageError{"unknown users action; expected list, resolve, credentials, revoke-credential, set-password, or erase"}
+	return commandResult{}, &usageError{"unknown users action; expected list, resolve, get, credentials, revoke-credential, set-password, verify-email, or erase"}
+}
+
+// accountCommand covers the end-user self-service surface. Every action
+// authenticates with the account's id_token (--id-token flag or
+// KOMISAR_ID_TOKEN) sent as the bearer credential — never the operator token.
+func accountCommand(ctx context.Context, api client.OperatorAPI, action string, args []string, values map[string]string, getenv func(string) string) (commandResult, error) {
+	idToken := values["id-token"]
+	if idToken == "" {
+		idToken = getenv("KOMISAR_ID_TOKEN")
+	}
+	if idToken == "" {
+		return commandResult{}, &usageError{"missing id token; use --id-token or KOMISAR_ID_TOKEN"}
+	}
+	switch action {
+	case "credentials":
+		if err := expectArgs(args, 0, "account credentials --id-token <token>"); err != nil {
+			return commandResult{}, err
+		}
+		account, err := api.AccountCredentials(ctx, idToken)
+		if err != nil {
+			return commandResult{}, err
+		}
+		human := strings.Join([]string{
+			"sub: " + account.Sub,
+			"username: " + stringPtr(account.Username),
+			"email: " + stringPtr(account.Email),
+			fmt.Sprintf("emailVerified: %t", account.EmailVerified),
+			fmt.Sprintf("hasPassword: %t", account.HasPassword),
+			credentialsHuman(account.Credentials),
+		}, "\n")
+		return commandResult{payload: account, human: human}, nil
+	case "revoke":
+		if err := expectArgs(args, 1, "account revoke <credentialId> --id-token <token>"); err != nil {
+			return commandResult{}, err
+		}
+		revoked, err := api.RevokeOwnCredential(ctx, idToken, args[0])
+		if err != nil {
+			return commandResult{}, err
+		}
+		payload := map[string]any{"ok": revoked.OK, "credentialId": args[0], "remainingCredentials": revoked.RemainingCredentials}
+		human := fmt.Sprintf("credential revoked: %s\nremainingCredentials: %d", args[0], revoked.RemainingCredentials)
+		return commandResult{payload: payload, human: human}, nil
+	case "rotate-recovery-codes":
+		if err := expectArgs(args, 0, "account rotate-recovery-codes --id-token <token>"); err != nil {
+			return commandResult{}, err
+		}
+		rotation, err := api.RotateRecoveryCodes(ctx, idToken)
+		if err != nil {
+			return commandResult{}, err
+		}
+		lines := append([]string{"recovery codes rotated; store them now — they are shown exactly once:"}, rotation.RecoveryCodes...)
+		return commandResult{payload: rotation, human: strings.Join(lines, "\n")}, nil
+	case "delete":
+		if err := expectArgs(args, 0, "account delete --id-token <token>"); err != nil {
+			return commandResult{}, err
+		}
+		if err := api.DeleteOwnAccount(ctx, idToken); err != nil {
+			return commandResult{}, err
+		}
+		return commandResult{payload: map[string]any{"ok": true, "erased": true}, human: "account erased"}, nil
+	}
+	return commandResult{}, &usageError{"unknown account action; expected credentials, revoke, rotate-recovery-codes, or delete"}
 }
 
 func rolesCommand(ctx context.Context, api client.OperatorAPI, action string, args []string, values map[string]string) (commandResult, error) {
@@ -676,6 +785,8 @@ func execute(ctx context.Context, api client.OperatorAPI, parsed parsedArgs, get
 		return statsCommand(ctx, api)
 	case "users":
 		return usersCommand(ctx, api, action, args, parsed.values, getenv)
+	case "account":
+		return accountCommand(ctx, api, action, args, parsed.values, getenv)
 	case "roles":
 		return rolesCommand(ctx, api, action, args, parsed.values)
 	case "groups":
@@ -685,5 +796,5 @@ func execute(ctx context.Context, api client.OperatorAPI, parsed parsedArgs, get
 	case "audit":
 		return auditCommand(ctx, api, action, args, parsed.values)
 	}
-	return commandResult{}, &usageError{"unknown resource; expected status, stats, discovery, jwks, metrics, users, roles, groups, invites, audit, config, or tui"}
+	return commandResult{}, &usageError{"unknown resource; expected status, stats, discovery, jwks, metrics, users, account, roles, groups, invites, audit, config, or tui"}
 }

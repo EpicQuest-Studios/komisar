@@ -200,6 +200,71 @@ it("accepts a valid CLIENT_IP_HEADER and treats empty as unset", () => {
     }
   });
 
+  it("requires EVENT_WEBHOOK_SECRET when EVENT_WEBHOOK_URL is set", () => {
+    const missingSecret = envSchema.safeParse({
+      ...base,
+      EVENT_WEBHOOK_URL: "https://ops.example.com/hooks/komisar",
+    });
+    expect(missingSecret.success).toBe(false);
+    if (!missingSecret.success) {
+      const paths = missingSecret.error.issues.map((issue) => issue.path.join("."));
+      expect(paths).toContain("EVENT_WEBHOOK_SECRET");
+    }
+    // Secret alone, URL+secret together, and neither are all valid.
+    expect(envSchema.parse(base).EVENT_WEBHOOK_URL).toBeUndefined();
+    expect(envSchema.parse(base).EVENT_WEBHOOK_SECRET).toBeUndefined();
+    expect(
+      envSchema.parse({ ...base, EVENT_WEBHOOK_SECRET: "sixteen-chars-here" })
+        .EVENT_WEBHOOK_SECRET,
+    ).toBe("sixteen-chars-here");
+    const paired = envSchema.parse({
+      ...base,
+      EVENT_WEBHOOK_URL: "https://ops.example.com/hooks/komisar",
+      EVENT_WEBHOOK_SECRET: "sixteen-chars-here",
+    });
+    expect(paired.EVENT_WEBHOOK_URL).toBe("https://ops.example.com/hooks/komisar");
+    expect(paired.EVENT_WEBHOOK_SECRET).toBe("sixteen-chars-here");
+    // Below the 16-character schema floor or a non-URL endpoint is rejected.
+    expect(envSchema.safeParse({ ...base, EVENT_WEBHOOK_SECRET: "short" }).success).toBe(false);
+    expect(
+      envSchema.safeParse({
+        ...base,
+        EVENT_WEBHOOK_URL: "not-a-url",
+        EVENT_WEBHOOK_SECRET: "sixteen-chars-here",
+      }).success,
+    ).toBe(false);
+  });
+
+  it("requires a longer EVENT_WEBHOOK_SECRET in production", () => {
+    const prod = {
+      ...base,
+      NODE_ENV: "production",
+      CLIENT_SECRET: "production-client-secret",
+      APP_SUB_PEPPER: "production-pepper-production-pepper",
+      OPERATOR_TOKEN: "production-operator-token!!",
+      JWKS_ENCRYPTION_KEY: "production-jwks-key-with-length",
+    };
+    // Between the 16-character schema minimum and the 24-character production
+    // floor is accepted outside production and rejected inside it.
+    const shortSecret = envSchema.safeParse({ ...prod, EVENT_WEBHOOK_SECRET: "sixteen-chars-here" });
+    expect(shortSecret.success).toBe(false);
+    if (!shortSecret.success) {
+      const paths = shortSecret.error.issues.map((issue) => issue.path.join("."));
+      expect(paths).toContain("EVENT_WEBHOOK_SECRET");
+    }
+    expect(
+      envSchema.safeParse({
+        ...prod,
+        EVENT_WEBHOOK_URL: "https://ops.example.com/hooks/komisar",
+        EVENT_WEBHOOK_SECRET: "production-webhook-secret!",
+      }).success,
+    ).toBe(true);
+    // URL without the secret keeps failing in production too.
+    expect(
+      envSchema.safeParse({ ...prod, EVENT_WEBHOOK_URL: "https://ops.example.com/hooks" }).success,
+    ).toBe(false);
+  });
+
   it("validates DB_SCHEMA as a lowercase PostgreSQL identifier", () => {
     expect(envSchema.parse({ ...base, DB_SCHEMA: "komisar" }).DB_SCHEMA).toBe("komisar");
     expect(envSchema.parse({ ...base, DB_SCHEMA: "app_schema_2" }).DB_SCHEMA).toBe("app_schema_2");

@@ -27,7 +27,7 @@ Tests run on `:memory:` SQLite by default and must not require external services
 - `packages/db` uses built-in `node:sqlite` for SQLite and `postgres` (`postgres.js`) for PostgreSQL; do not add other database drivers.
 - Zero-PII by default: `PASSWORD_AUTH_ENABLED` and `EMAIL_AUTH_ENABLED` are opt-in; never require email/PII for passkey-only accounts and never link identities by unverified email.
 - Push payloads/Tier-A authenticator work are out of scope for this repository.
-- Proof-of-work is optional and off by default: `POW_ENABLED`/`POW_PROTECT` gate unauthenticated initiation endpoints per flow group (login/register/recovery/password/email). Challenges are single-use, atomically consumed; the gate runs after cheap validation and rate limits but before scrypt, email dispatch, or row writes.
+- Proof-of-work is optional and off by default: `POW_ENABLED`/`POW_PROTECT` gate unauthenticated initiation endpoints per flow group (login/register/recovery/password/email). Challenges are single-use, atomically consumed; the gate runs after cheap validation and rate limits but before password hashing, email dispatch, or row writes.
 - Never log `CLIENT_SECRET`, `OPERATOR_TOKEN`, passwords, password hashes, invite tokens, recovery codes, authorization codes, email OTPs/verification tokens, or private JWKS material.
 
 ## Implementation notes

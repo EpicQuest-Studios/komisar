@@ -133,6 +133,33 @@ type PasswordSetResponse struct {
 	PasswordSet bool    `json:"password_set"`
 }
 
+// EmailVerifyStartRequest is the POST /v1/inline/email/verify/start body. The
+// CLI normally relies on HTTP Basic RP credentials (added by the transport for
+// every /v1/inline/* path); ClientID/ClientSecret exist for body-auth callers.
+type EmailVerifyStartRequest struct {
+	Email        string `json:"email"`
+	Sub          string `json:"sub,omitempty"`
+	ClientID     string `json:"client_id,omitempty"`
+	ClientSecret string `json:"client_secret,omitempty"`
+}
+
+// AccountCredentials is the GET /v1/inline/account/credentials self-service
+// inventory for the bearer id_token's subject.
+type AccountCredentials struct {
+	Sub           string       `json:"sub"`
+	Username      *string      `json:"username"`
+	Email         *string      `json:"email"`
+	EmailVerified bool         `json:"emailVerified"`
+	HasPassword   bool         `json:"hasPassword"`
+	Credentials   []Credential `json:"credentials"`
+}
+
+// RecoveryCodeRotation carries the ten fresh pkr-… codes returned exactly once
+// by POST /v1/inline/account/recovery-codes/rotate.
+type RecoveryCodeRotation struct {
+	RecoveryCodes []string `json:"recoveryCodes"`
+}
+
 type Role struct {
 	Name        string  `json:"name"`
 	Description *string `json:"description"`

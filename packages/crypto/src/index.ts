@@ -79,6 +79,7 @@ export function pkceVerify(verifier: string, challenge: string): boolean {
 
 export {
   hashPassword,
+  needsPasswordRehash,
   verifyPassword,
   verifyDummyPassword,
   validatePasswordStrength,

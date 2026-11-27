@@ -15,6 +15,7 @@ func strptr(value string) *string { return &value }
 
 type fakeAPI struct {
 	users       client.UserList
+	user        client.User
 	roles       client.RoleList
 	groups      client.GroupList
 	invites     client.InviteList
@@ -25,6 +26,7 @@ type fakeAPI struct {
 	calls       []string
 	lastUsers   client.PageOptions
 	passwords   []string
+	verifyReqs  []client.EmailVerifyStartRequest
 }
 
 func (f *fakeAPI) record(call string) { f.calls = append(f.calls, call) }
@@ -62,6 +64,13 @@ func (f *fakeAPI) ResolveUser(_ context.Context, identifier string) (client.User
 	f.record("users:resolve:" + identifier)
 	return client.UserResolve{Sub: "sub-1"}, nil
 }
+func (f *fakeAPI) GetUser(_ context.Context, sub string) (client.User, error) {
+	f.record("users:get:" + sub)
+	if f.user.Sub != "" {
+		return f.user, nil
+	}
+	return client.User{Sub: sub, Status: "active"}, nil
+}
 func (f *fakeAPI) ListCredentials(_ context.Context, sub string) (client.CredentialList, error) {
 	f.record("credentials:list:" + sub)
 	return f.credentials, nil
@@ -75,8 +84,29 @@ func (f *fakeAPI) SetPassword(_ context.Context, req client.PasswordSetRequest) 
 	f.passwords = append(f.passwords, req.Password)
 	return client.PasswordSetResponse{OK: true, Sub: req.Sub, PasswordSet: true}, nil
 }
+func (f *fakeAPI) StartEmailVerification(_ context.Context, req client.EmailVerifyStartRequest) error {
+	f.record("users:verify-email:" + req.Sub + ":" + req.Email)
+	f.verifyReqs = append(f.verifyReqs, req)
+	return nil
+}
 func (f *fakeAPI) EraseUser(_ context.Context, sub string) error {
 	f.record("users:erase:" + sub)
+	return nil
+}
+func (f *fakeAPI) AccountCredentials(_ context.Context, idToken string) (client.AccountCredentials, error) {
+	f.record("account:credentials")
+	return client.AccountCredentials{Sub: "sub-1", Credentials: f.credentials.Credentials}, nil
+}
+func (f *fakeAPI) RevokeOwnCredential(_ context.Context, idToken, credentialID string) (client.CredentialRevokeResponse, error) {
+	f.record("account:revoke:" + credentialID)
+	return client.CredentialRevokeResponse{OK: true, RemainingCredentials: 1}, nil
+}
+func (f *fakeAPI) RotateRecoveryCodes(_ context.Context, idToken string) (client.RecoveryCodeRotation, error) {
+	f.record("account:rotate-recovery-codes")
+	return client.RecoveryCodeRotation{RecoveryCodes: []string{"pkr_one", "pkr_two"}}, nil
+}
+func (f *fakeAPI) DeleteOwnAccount(_ context.Context, idToken string) error {
+	f.record("account:delete")
 	return nil
 }
 func (f *fakeAPI) ListRoles(context.Context, client.PageOptions) (client.RoleList, error) {
@@ -511,6 +541,55 @@ func TestRenderingNeverContainsClientSecret(t *testing.T) {
 	content = ansi.Strip(m.View().Content)
 	if !strings.Contains(content, "Secrets are never rendered") {
 		t.Fatal("help overlay missing")
+	}
+}
+
+func TestVerifyEmailFlowAndInspectorGetUser(t *testing.T) {
+	api := &fakeAPI{
+		users:       client.UserList{Users: []client.User{{Sub: "sub-1", Status: "active", Email: strptr("alice@example.com")}}},
+		user:        client.User{Sub: "sub-1", Status: "active", Email: strptr("alice@example.com"), EmailVerified: true, PasskeyCount: 3},
+		credentials: client.CredentialList{Credentials: []client.Credential{{CredentialID: "cred-1", CreatedAt: 1}}},
+	}
+	m := newTestModel(api)
+	m.view = viewUsers
+	m, _ = update(t, m, pageLoadedMsg{view: viewUsers, users: api.users})
+
+	// Table-level v opens the verify-email input prefilled with the stored email.
+	m, _ = update(t, m, mkKey("v"))
+	if m.modal != modalInput || m.input.purpose != inputVerifyEmail || m.input.fields[0].value != "alice@example.com" || m.input.context != "sub-1" {
+		t.Fatalf("verify input mismatch: %+v", m.input)
+	}
+	m.input.fields[0].value = "new@example.com"
+	m, cmd := update(t, m, mkKey("enter"))
+	if cmd == nil || m.modal != modalNone {
+		t.Fatalf("verify submit mismatch modal=%v cmd nil=%t", m.modal, cmd == nil)
+	}
+	op := cmd().(opDoneMsg)
+	if op.err != nil || len(api.verifyReqs) != 1 || api.verifyReqs[0].Sub != "sub-1" || api.verifyReqs[0].Email != "new@example.com" {
+		t.Fatalf("verify op mismatch: %+v reqs=%v", op, api.verifyReqs)
+	}
+
+	// The inspector refreshes the descriptor through GetUser.
+	m, cmd = update(t, m, mkKey("enter"))
+	if m.modal != modalUserDetail || cmd == nil {
+		t.Fatalf("inspector did not open: modal=%v", m.modal)
+	}
+	m, _ = update(t, m, cmd())
+	if !contains(api.calls, "users:get:sub-1") {
+		t.Fatalf("inspector did not call GetUser: %v", api.calls)
+	}
+	if m.detail.user.PasskeyCount != 3 || !m.detail.user.EmailVerified {
+		t.Fatalf("inspector did not refresh user descriptor: %+v", m.detail.user)
+	}
+
+	// v inside the inspector returns to the inspector on submit/esc.
+	m, _ = update(t, m, mkKey("v"))
+	if m.modal != modalInput || m.input.purpose != inputVerifyEmail || m.input.returnModal != modalUserDetail {
+		t.Fatalf("inspector verify input mismatch: %+v", m.input)
+	}
+	m, _ = update(t, m, mkKey("esc"))
+	if m.modal != modalUserDetail {
+		t.Fatalf("esc did not return to inspector: modal=%v", m.modal)
 	}
 }
 

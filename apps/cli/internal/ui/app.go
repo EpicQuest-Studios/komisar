@@ -55,6 +55,7 @@ const (
 	inputAttachGroupRole
 	inputDetachGroupRole
 	inputAuditFilter
+	inputVerifyEmail
 )
 
 type inputField struct {
@@ -197,6 +198,7 @@ type pageLoadedMsg struct {
 
 type userDetailLoadedMsg struct {
 	sub         string
+	user        client.User
 	credentials []client.Credential
 	roles       []string
 	directRoles []string
@@ -432,6 +434,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.detail != nil && m.detail.user.Sub == msg.sub {
 			m.detail.loading = false
 			m.detail.err = msg.err
+			if msg.user.Sub != "" {
+				m.detail.user = msg.user
+			}
 			m.detail.credentials = msg.credentials
 			m.detail.roles = msg.roles
 			m.detail.directRoles = msg.directRoles

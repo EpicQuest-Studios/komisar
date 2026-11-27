@@ -153,4 +153,33 @@ describe("operator bearer token authentication", () => {
       expect.objectContaining({ action: "role.created", actor: "operator" }),
     ]);
   });
+
+  it("serves GET /v1/users/:sub with operator auth and rejects RP credentials", async () => {
+    const h = await createTestHarness();
+    const userId = randomUUID();
+    await insertUser(h.db, { id: userId, username: "alice" });
+    const sub = pairwiseSubForUser(h, userId);
+
+    const unauth = await h.app.request(`http://test.local/v1/users/${sub}`, {
+      headers: { authorization: rpBasic(h) },
+    });
+    expect(unauth.status).toBe(401);
+
+    const ok = await h.app.request(`http://test.local/v1/users/${sub}`, {
+      headers: { authorization: operatorAuth(h) },
+    });
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toMatchObject({
+      sub,
+      username: "alice",
+      status: "active",
+      hasPassword: false,
+      passkeyCount: 0,
+    });
+
+    const missing = await h.app.request("http://test.local/v1/users/nonexistent", {
+      headers: { authorization: operatorAuth(h) },
+    });
+    expect(missing.status).toBe(404);
+  });
 });

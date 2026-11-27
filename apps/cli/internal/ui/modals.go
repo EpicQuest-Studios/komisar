@@ -108,6 +108,25 @@ func (m Model) openGroupRoleInput(purpose inputPurpose) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// openVerifyEmailInput starts the RP-credentialed email verification flow for
+// a user. The field is prefilled with the account's stored email so the common
+// "verify existing address" case is one keypress; editing targets a new one.
+func (m Model) openVerifyEmailInput(user client.User, returnModal modalID) (tea.Model, tea.Cmd) {
+	email := ""
+	if user.Email != nil {
+		email = *user.Email
+	}
+	m.input = inputState{
+		purpose:     inputVerifyEmail,
+		title:       "Start email verification for " + user.Sub,
+		context:     user.Sub,
+		returnModal: returnModal,
+		fields:      []inputField{{label: "email", value: email, required: true}},
+	}
+	m.modal = modalInput
+	return m, nil
+}
+
 func (m Model) openUserInput(purpose inputPurpose) (tea.Model, tea.Cmd) {
 	if m.detail == nil {
 		return m, nil
@@ -237,6 +256,11 @@ func (m Model) submitInput() (tea.Model, tea.Cmd) {
 		return m, operationCmd(api, viewGroups, "", "role detached: "+role+" -> "+group, func(ctx context.Context) error {
 			return api.RemoveGroupRole(ctx, group, role)
 		})
+	case inputVerifyEmail:
+		sub, email := input.context, values[0]
+		return m, operationCmd(api, viewUsers, sub, "verification email sent: "+email+" -> "+sub, func(ctx context.Context) error {
+			return api.StartEmailVerification(ctx, client.EmailVerifyStartRequest{Sub: sub, Email: email})
+		})
 	case inputAuditFilter:
 		b := m.browser(viewAudit)
 		b.auditAction, b.auditActor, b.auditTarget = values[0], values[1], values[2]
@@ -343,6 +367,8 @@ func (m Model) updateUserDetail(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	case "w":
 		return m.openUserInput(inputSetPassword)
+	case "v":
+		return m.openVerifyEmailInput(m.detail.user, modalUserDetail)
 	case "a":
 		return m.openUserInput(inputAssignUserRole)
 	case "x":
@@ -571,7 +597,7 @@ func (m Model) userDetailBox() string {
 		m.st.modalTitle.Render("User inspector"),
 		"",
 		"sub: " + safe(d.user.Sub),
-		"username: " + ptrString(d.user.Username) + "  email: " + ptrString(d.user.Email) + "  status: " + safe(d.user.Status),
+		"username: " + ptrString(d.user.Username) + "  email: " + ptrString(d.user.Email) + "  emailVerified: " + boolLabel(d.user.EmailVerified, "yes", "no") + "  status: " + safe(d.user.Status),
 		"passkeys: " + strconv.Itoa(d.user.PasskeyCount) + "  password: " + boolLabel(d.user.HasPassword, "set", "not set"),
 		"",
 	}
@@ -598,7 +624,7 @@ func (m Model) userDetailBox() string {
 			"groups: "+firstOrNone(strings.Join(d.groups, ", ")),
 		)
 	}
-	lines = append(lines, "", m.st.dimText.Render("j/k credential · d revoke passkey · w set password · a/x role · g/u group · e erase · esc close"))
+	lines = append(lines, "", m.st.dimText.Render("j/k credential · d revoke passkey · w set password · v verify email · a/x role · g/u group · e erase · esc close"))
 	return m.st.modal.Render(strings.Join(lines, "\n"))
 }
 
@@ -662,6 +688,7 @@ func helpText(st styles) string {
 		{"d", "delete/revoke selected resource with confirmation"},
 		{"a / x", "attach/detach group roles; assign/revoke user roles in inspector"},
 		{"w", "set user password in inspector"},
+		{"v", "start email verification for the selected user"},
 		{"e", "GDPR erase user in inspector"},
 		{"p", "switch active tenant/instance profile"},
 		{"r", "refresh current view"},

@@ -14,6 +14,7 @@ import {
   type RateLimiter,
 } from "@komisar/ratelimit";
 import { healthRoutes } from "./routes/health.js";
+import { accountRoutes } from "./routes/account.js";
 import { inlineRoutes } from "./routes/inline.js";
 import { inviteRoutes } from "./routes/invites.js";
 import { tokenRoutes } from "./routes/token.js";
@@ -78,7 +79,13 @@ passkey-gated two-phase ceremony at /v1/inline/credentials/add/* so a signed-in
 user can enroll additional passkeys (phone + laptop) on the same sub.
 
 Recovery revokes all prior credentials by default (revoke_existing=true at the
-recover/options step). Operator-token-authenticated server-to-server management
+recover/options step). Users self-manage their own account with a bearer
+id_token (Authorization: Bearer <id_token>) at /v1/inline/account/*: GET
+credentials inventory, DELETE credentials/:credentialId, POST
+recovery-codes/rotate (ten fresh pkr-… codes shown once), and DELETE
+/v1/inline/account for GDPR self-erasure; the mutating endpoints require a
+fresh auth_time (≤900s, else 403 reauth_required). Operator-token-authenticated
+server-to-server management
 (Authorization: Bearer <OPERATOR_TOKEN>): GET
 /v1/users/:sub/credentials (safe metadata incl. deviceName, createdAt,
 lastUsedAt), DELETE /v1/users/:sub/credentials/:credentialId (409
@@ -480,10 +487,11 @@ export function buildApp(
   });
 
   app.route("/", healthRoutes(runtimeDeps));
+  app.route("/", rbacRoutes(runtimeDeps));
   app.route("/", tokenRoutes(runtimeDeps));
   app.route("/", inviteRoutes(runtimeDeps));
-  app.route("/", rbacRoutes(runtimeDeps));
   app.route("/", adminRoutes(runtimeDeps));
+  app.route("/", accountRoutes(runtimeDeps));
   app.route("/", inlineRoutes(runtimeDeps));
   app.route("/", emailRoutes(runtimeDeps));
   app.route("/", passwordRoutes(runtimeDeps));

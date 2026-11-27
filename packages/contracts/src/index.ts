@@ -48,6 +48,7 @@ export const ErrorCodeSchema = z.enum([
   "feature_disabled",
   "pow_required",
   "pow_invalid",
+  "reauth_required",
   "rate_limited",
   "server_error",
   "internal",

@@ -17,14 +17,19 @@ on this surface accepts more than one kind of authority:
 | Actor | Credential | Endpoints |
 | --- | --- | --- |
 | End user (browser, inline) | WebAuthn ceremony or emailed one-time code — no account credential required | `POST /v1/inline/*` (CORS-allowlisted, PKCE + `bindToken` bound) |
-| End user (step-up) | `Authorization: Bearer <id_token>` — a valid, unexpired ES256 id_token | `/v1/inline/credentials/add/options`, `/v1/inline/password/set`, `/v1/inline/email/verify/start` |
+| End user (step-up) | `Authorization: Bearer <id_token>` — a valid, unexpired ES256 id_token | `/v1/inline/credentials/add/options`, `/v1/inline/password/set`, `/v1/inline/email/verify/start`, `/v1/inline/account/*` |
 | RP backend (on behalf of a user) | `client_id` + `client_secret` (JSON body or HTTP Basic) plus the user's pairwise `sub` | `/v1/inline/password/set`, `/v1/inline/email/verify/start`, `POST /v1/token` |
 | Operator | `Authorization: Bearer <OPERATOR_TOKEN>` | `GET /v1/users/:sub/credentials`, `DELETE /v1/users/:sub/credentials/:credentialId`, `DELETE /v1/users/:sub`, and the rest of the management surface |
 
 - The RP `CLIENT_ID`/`CLIENT_SECRET` pair does **not** authorize operator
   endpoints, and `OPERATOR_TOKEN` is never accepted on `/v1/inline/*`.
 - `id_token`s expire 120 seconds after issue, so "recent id_token" requirements
-  are enforced by the token's own expiry — there is no separate step-up window.
+  are normally enforced by the token's own expiry. The destructive
+  self-service endpoints (`DELETE /v1/inline/account/credentials/:credentialId`,
+  `POST /v1/inline/account/recovery-codes/rotate`, `DELETE /v1/inline/account`)
+  additionally require a **fresh** `auth_time` claim — at most 900 seconds
+  old — and answer `403 reauth_required` when it is stale, so step-up is a
+  fresh inline sign-in whose code is exchanged for a new id_token.
 - `sub` is always the pairwise subject from the id_token (stable for this
   deployment/client pair, unlinkable elsewhere). Operators can resolve it with
   `GET /v1/users` or `GET /v1/users/resolve?identifier=…`.
@@ -333,7 +338,7 @@ never rotates recovery codes.
 
 ## 5. Listing, revoking, and erasing credentials
 
-### What is operator-only today
+### The operator credential-management surface
 
 These endpoints accept **only** `Authorization: Bearer <OPERATOR_TOKEN>`. The
 RP client pair is rejected with `401 unauthorized` — keep `OPERATOR_TOKEN` on
@@ -367,24 +372,111 @@ The `:sub` path parameter is the pairwise subject. A `credentialId` is only
 revocable when it belongs to that `sub` — a cross-account id returns `404`, so
 the value can safely travel through an RP route parameter.
 
+### Self-service account endpoints
+
+End users manage their own account through `/v1/inline/account/*`, all
+authenticated by `Authorization: Bearer <id_token>` — the ES256 id_token the RP
+backend obtained at `POST /v1/token` and hands back to the browser (or holds
+server-side and proxies). The token is verified against
+`/.well-known/jwks.json` (`iss` = `API_ORIGIN`, `aud` = `CLIENT_ID`, unexpired)
+and its `sub` must resolve to an **active** user; anything else is `401
+unauthorized`. These endpoints never accept `OPERATOR_TOKEN` or RP client
+credentials, and CORS follows the same `ALLOWED_ORIGINS` allowlist as the rest
+of `/v1/inline/*` (preflights advertise `GET, POST, DELETE, OPTIONS`).
+
+```bash
+# Credential inventory — same safe metadata as the operator list, plus
+# username/email/hasPassword for the token's own subject.
+curl -H "authorization: Bearer $ID_TOKEN" \
+  http://localhost:3000/v1/inline/account/credentials
+# → 200 { "sub": "…", "username": null, "email": null, "emailVerified": false,
+#         "hasPassword": false, "credentials": [
+#           { "credentialId", "deviceName", "transports", "aaguid",
+#             "backupEligible", "backupState", "createdAt", "lastUsedAt" } ] }
+
+# Revoke one of the user's own passkeys
+curl -X DELETE -H "authorization: Bearer $ID_TOKEN" \
+  http://localhost:3000/v1/inline/account/credentials/$CREDENTIAL_ID
+# → 200 { "ok": true, "remainingCredentials": 1 }
+# → 403 reauth_required | 404 not_found | 409 last_credential
+
+# Rotate the recovery-code set — ten fresh pkr-… codes, shown once
+curl -X POST -H "authorization: Bearer $ID_TOKEN" \
+  http://localhost:3000/v1/inline/account/recovery-codes/rotate
+# → 200 { "recoveryCodes": ["pkr-…", "… (10 total)"] }
+# → 403 reauth_required
+
+# Erase the account — GDPR Art. 17 self-service
+curl -X DELETE -H "authorization: Bearer $ID_TOKEN" \
+  http://localhost:3000/v1/inline/account
+# → 200 { "ok": true, "erased": true } — user row, passkeys, the password
+#   credential, recovery codes, email verification rows, and RBAC assignments
+#   are removed (ON DELETE CASCADE); auth_requests keep no user link.
+```
+
+The three mutating endpoints require a **fresh** `auth_time` claim: the
+id_token must have been issued from a sign-in no more than 900 seconds ago.
+Stale tokens get `403 { "error": { "code": "reauth_required" } }` — run
+`signInInline` again, exchange the code, and retry. Because id_tokens live
+only 120 seconds, any unexpired token normally satisfies the window; the check
+exists so a held-over or long-lived token can never alone authorize
+destruction. `GET /v1/inline/account/credentials` is read-only and needs only
+a valid token.
+
+Revocation is scoped to the token's own `sub` — a `credentialId` belonging to
+another user returns `404 not_found`. The last-credential guard is identical
+to the operator rule: deleting the final passkey requires a password
+credential on the account, else `409 last_credential`. Recovery-code rotation
+consumes every active code and mints a fresh set of ten in one transaction
+(audit `recovery_codes.rotated`, actor `user:<sub>`); the new codes are
+returned exactly once. Self-erasure audits `user.erased` with actor
+`user:<sub>`; the bearer token cannot be reused afterwards because the user it
+resolved to is gone.
+
+### SDK
+
+```ts
+import {
+  getAccountCredentials,
+  revokeAccountCredential,
+  rotateRecoveryCodes,
+  deleteAccount,
+} from "http://localhost:3000/v1/elements.js";
+
+const account = await getAccountCredentials({ apiUrl: API, idToken });
+await revokeAccountCredential({ apiUrl: API, idToken, credentialId });
+const { recoveryCodes } = await rotateRecoveryCodes({ apiUrl: API, idToken });
+await deleteAccount({ apiUrl: API, idToken }); // irreversible
+```
+
+All four methods take `{ apiUrl, idToken }` and throw `KomisarError` carrying
+the server's error `code` (`unauthorized`, `reauth_required`,
+`last_credential`, `not_found`).
+
 ### What end users can self-serve
 
 - **Add a passkey** — passkey-gated two-phase ceremony, or a bearer id_token
   shortcut (section 1).
 - **Set/change a password** — bearer id_token (section 2).
 - **Verify/link an email** — bearer id_token (section 3).
+- **List and revoke own passkeys** — `GET`/`DELETE
+  /v1/inline/account/credentials[/:credentialId]` (above).
+- **Rotate own recovery codes** — `POST /v1/inline/account/recovery-codes/rotate`.
+- **Erase own account** — `DELETE /v1/inline/account`.
 
-There is currently **no** end-user-facing credential list, revoke, or
-self-erasure endpoint: `GET`/`DELETE /v1/users/:sub/credentials` and `DELETE
-/v1/users/:sub` are operator-authenticated. The supported way to offer "manage
-my passkeys" UI is the RP-backend proxy pattern below.
+The operator surface (`GET`/`DELETE /v1/users/:sub/credentials`, `DELETE
+/v1/users/:sub`) remains for server-to-server administration: RP backends that
+prefer keeping every destructive call behind their own session checks can
+still proxy it exactly as below.
 
 ### Recommended RP-backend pattern for self-service passkey management
 
 The RP backend already holds a verified session for the user and can hold
 `OPERATOR_TOKEN` as a server-side secret — in this single-tenant deployment the
-RP operator *is* the deployment operator. Build thin, session-bound routes that
-call the operator surface on the user's behalf:
+RP operator *is* the deployment operator. The simplest path is forwarding the
+user's fresh id_token to `/v1/inline/account/*` above; alternatively, build
+thin, session-bound routes that call the operator surface on the user's
+behalf:
 
 1. **Source `sub` from the session, never from the client.** The `sub` was
    fixed at the `/v1/token` exchange; accept at most the `credentialId` path
@@ -392,9 +484,9 @@ call the operator surface on the user's behalf:
 2. **Step up before destructive calls.** Require a fresh id_token for revoke
    and erase operations — e.g. run `signInInline` again and exchange the code,
    then verify `sub` matches the session and `auth_time`/`iat` is seconds old.
-   (For `/v1/inline/password/set` and the credential-add shortcut the API
-   enforces recency itself via token expiry; for operator calls the freshness
-   check is the RP's responsibility.)
+   (The `/v1/inline/account/*` endpoints enforce the 900-second `auth_time`
+   window server-side; for operator calls the freshness check is the RP's
+   responsibility.)
 3. **Map `409 last_credential` to UX.** When the passkey being revoked is the
    account's last sign-in method, the API refuses. Offer the user two paths:
    add another credential first (a new passkey, or a password via
@@ -436,16 +528,17 @@ app.delete("/account/passkeys/:credentialId", requireSession, async (req, res) =
 
 ### The last-credential guard
 
-`DELETE /v1/users/:sub/credentials/:credentialId` refuses to remove the
-account's final sign-in method: when the target is the **last passkey**, the
-delete is allowed only if the user still has a password credential (passwords
-are a sign-in method but are not listed under `credentials`). Otherwise the
-response is `409 last_credential` and the correct next step is either enrolling
-a replacement credential first or full erasure via `DELETE /v1/users/:sub`.
-Concurrent revocations are serialized — PostgreSQL locks the user row, SQLite
-serializes the transaction — so two simultaneous deletes cannot both pass the
-guard. `remainingCredentials` in the success response counts remaining
-passkeys.
+Both `DELETE /v1/users/:sub/credentials/:credentialId` (operator) and `DELETE
+/v1/inline/account/credentials/:credentialId` (self-service) refuse to remove
+the account's final sign-in method: when the target is the **last passkey**,
+the delete is allowed only if the user still has a password credential
+(passwords are a sign-in method but are not listed under `credentials`).
+Otherwise the response is `409 last_credential` and the correct next step is
+either enrolling a replacement credential first or full erasure via `DELETE
+/v1/users/:sub` / `DELETE /v1/inline/account`. Concurrent revocations are
+serialized — PostgreSQL locks the user row, SQLite serializes the transaction —
+so two simultaneous deletes cannot both pass the guard.
+`remainingCredentials` in the success response counts remaining passkeys.
 
 ## Reference
 
@@ -485,8 +578,9 @@ Operator visibility via `GET /v1/audit` (`action` filter):
 | `credential.added` | add-credential create phase enrolled the passkey |
 | `account.recovered` | recovery verify completed |
 | `credentials.purged_on_recovery` | pre-existing credentials revoked during recovery |
-| `credential.revoked` | operator deleted a credential |
-| `user.erased` | operator erased a user |
+| `credential.revoked` | operator or owning user deleted a credential |
+| `recovery_codes.rotated` | user rotated their recovery-code set via `/v1/inline/account/recovery-codes/rotate` |
+| `user.erased` | operator or owning user erased the account |
 | `password.registered` / `password.login` / `password.set` | password account lifecycle |
 | `password.reset_started` / `password.reset` | password reset start/confirm |
 | `email.verification_started` / `email.verified` | email verification dispatched/confirmed |

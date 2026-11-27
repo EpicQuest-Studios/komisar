@@ -386,6 +386,125 @@ func TestInvitesAuditSystemAndMetricsEndpoints(t *testing.T) {
 	}
 }
 
+func TestGetUserAndStartEmailVerificationEndpoints(t *testing.T) {
+	h := newHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/users/sub-1":
+			writeJSON(t, w, 200, map[string]any{
+				"sub": "sub-1", "username": "alice", "email": "alice@example.com", "emailVerified": false,
+				"status": "active", "createdAt": 42, "hasPassword": true, "passkeyCount": 2,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/inline/email/verify/start":
+			writeJSON(t, w, 202, map[string]any{"ok": true})
+		default:
+			writeJSON(t, w, 404, map[string]any{"error": map[string]string{"code": "not_found", "message": "not found"}})
+		}
+	}, "id", "secret", "op-token")
+	ctx := context.Background()
+	user, err := h.client.GetUser(ctx, "sub-1")
+	if err != nil {
+		t.Fatalf("GetUser: %v", err)
+	}
+	if user.Sub != "sub-1" || user.Username == nil || *user.Username != "alice" || !user.HasPassword || user.PasskeyCount != 2 {
+		t.Fatalf("unexpected user: %+v", user)
+	}
+	if got := h.requests[0].authorization; got != "Bearer op-token" {
+		t.Fatalf("GetUser auth = %q, want operator bearer", got)
+	}
+	err = h.client.StartEmailVerification(ctx, EmailVerifyStartRequest{Sub: "sub-1", Email: "alice@example.com"})
+	if err != nil {
+		t.Fatalf("StartEmailVerification: %v", err)
+	}
+	req := h.requests[1]
+	if req.method != http.MethodPost || req.path != "/v1/inline/email/verify/start" {
+		t.Fatalf("unexpected request: %s %s", req.method, req.path)
+	}
+	if !strings.HasPrefix(req.authorization, "Basic ") {
+		t.Fatalf("verify/start auth = %q, want Basic RP credentials", req.authorization)
+	}
+	var body map[string]any
+	if err := json.Unmarshal([]byte(req.body), &body); err != nil {
+		t.Fatalf("verify/start body json: %v", err)
+	}
+	if body["sub"] != "sub-1" || body["email"] != "alice@example.com" {
+		t.Fatalf("unexpected verify/start body: %v", body)
+	}
+}
+
+func TestAccountSelfServiceEndpointsUseBearerIdToken(t *testing.T) {
+	idToken := "id.token.jwt"
+	h := newHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/inline/account/credentials":
+			writeJSON(t, w, 200, map[string]any{
+				"sub": "sub-1", "username": "alice", "email": "alice@example.com", "emailVerified": true,
+				"hasPassword": false,
+				"credentials": []map[string]any{{"credentialId": "cred-1", "createdAt": 1}},
+			})
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/inline/account/credentials/cred-1":
+			writeJSON(t, w, 200, map[string]any{"ok": true, "remainingCredentials": 2})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/inline/account/recovery-codes/rotate":
+			writeJSON(t, w, 200, map[string]any{"recoveryCodes": []string{"pkr_a", "pkr_b"}})
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/inline/account":
+			writeJSON(t, w, 200, map[string]any{"ok": true, "erased": true})
+		default:
+			writeJSON(t, w, 404, map[string]any{"error": map[string]string{"code": "not_found", "message": "not found"}})
+		}
+	}, "id", "secret", "op-token")
+	ctx := context.Background()
+	account, err := h.client.AccountCredentials(ctx, idToken)
+	if err != nil {
+		t.Fatalf("AccountCredentials: %v", err)
+	}
+	if account.Sub != "sub-1" || !account.EmailVerified || len(account.Credentials) != 1 {
+		t.Fatalf("unexpected account: %+v", account)
+	}
+	revoked, err := h.client.RevokeOwnCredential(ctx, idToken, "cred-1")
+	if err != nil || !revoked.OK || revoked.RemainingCredentials != 2 {
+		t.Fatalf("RevokeOwnCredential: %+v %v", revoked, err)
+	}
+	rotation, err := h.client.RotateRecoveryCodes(ctx, idToken)
+	if err != nil || len(rotation.RecoveryCodes) != 2 {
+		t.Fatalf("RotateRecoveryCodes: %+v %v", rotation, err)
+	}
+	if err := h.client.DeleteOwnAccount(ctx, idToken); err != nil {
+		t.Fatalf("DeleteOwnAccount: %v", err)
+	}
+	want := []string{
+		"GET /v1/inline/account/credentials",
+		"DELETE /v1/inline/account/credentials/cred-1",
+		"POST /v1/inline/account/recovery-codes/rotate",
+		"DELETE /v1/inline/account",
+	}
+	for i, req := range h.requests {
+		if got := req.method + " " + req.path; got != want[i] {
+			t.Fatalf("request %d = %s, want %s", i, got, want[i])
+		}
+		// The self-service surface must carry the user id_token and never the
+		// RP client credentials or the operator token.
+		if req.authorization != "Bearer "+idToken {
+			t.Fatalf("request %d auth = %q, want bearer id_token", i, req.authorization)
+		}
+	}
+}
+
+func TestAccountErrorsRedactIdToken(t *testing.T) {
+	idToken := "sensitive.id.token"
+	h := newHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, 403, map[string]any{"error": map[string]string{"code": "reauth_required", "message": "echo " + idToken}})
+	}, "id", "secret", "op-token")
+	_, err := h.client.AccountCredentials(context.Background(), idToken)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if strings.Contains(err.Error(), idToken) {
+		t.Fatalf("error leaks id_token: %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), "reauth_required") {
+		t.Fatalf("error lost server code: %q", err.Error())
+	}
+}
+
 func TestAPIErrorsRedactClientAndUserPasswords(t *testing.T) {
 	secret := "p%a ss:cret&=+"
 	password := "user pass:word"

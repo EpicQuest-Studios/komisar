@@ -130,6 +130,9 @@ export const envSchema = z
     EMAIL_FROM: z.string().optional(),
     EMAIL_WEBHOOK_URL: z.url().optional(),
 
+    EVENT_WEBHOOK_URL: z.url().optional(),
+    EVENT_WEBHOOK_SECRET: z.string().min(16).optional(),
+
     LOG_LEVEL: z.enum(["debug", "info", "warn", "error"]).default("info"),
     KOMISAR_OTEL: z
       .preprocess(
@@ -197,6 +200,14 @@ export const envSchema = z
       });
     }
 
+    if (val.EVENT_WEBHOOK_URL && !val.EVENT_WEBHOOK_SECRET) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["EVENT_WEBHOOK_SECRET"],
+        message: "EVENT_WEBHOOK_SECRET is required when EVENT_WEBHOOK_URL is set",
+      });
+    }
+
     if (val.NODE_ENV === "production") {
       if (val.EMAIL_AUTH_ENABLED && val.EMAIL_PROVIDER === "disabled") {
         ctx.addIssue({
@@ -234,6 +245,13 @@ export const envSchema = z
           code: "custom",
           path: ["JWKS_ENCRYPTION_KEY"],
           message: "JWKS_ENCRYPTION_KEY must be changed from the development default and be at least 24 characters in production",
+        });
+      }
+      if (val.EVENT_WEBHOOK_SECRET && val.EVENT_WEBHOOK_SECRET.length < 24) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["EVENT_WEBHOOK_SECRET"],
+          message: "EVENT_WEBHOOK_SECRET must be at least 24 characters in production",
         });
       }
     }

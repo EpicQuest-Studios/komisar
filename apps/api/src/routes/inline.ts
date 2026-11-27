@@ -48,6 +48,7 @@ import { abortTx, transact } from "../lib/tx.js";
 import { authenticateBearerIdToken } from "../lib/id-token-auth.js";
 import { rateLimitExceeded } from "../lib/route-rate-limit.js";
 import { requirePow } from "../lib/pow.js";
+import { emitSecurityEvent } from "../lib/webhooks.js";
 import type { AuthenticationResponseJSON, RegistrationResponseJSON } from "@simplewebauthn/server";
 
 const err = (code: string, message: string) => ({ error: { code, message } });
@@ -727,6 +728,7 @@ export function inlineRoutes(deps: AppDeps) {
         state: ctx.state,
         redirect: redirectWithCode(ctx, code),
         recoveryCodes,
+        pairwiseSub,
       };
     });
 
@@ -738,8 +740,16 @@ export function inlineRoutes(deps: AppDeps) {
         : 400;
       return c.json(err(result.error, "inline registration verification failed"), status);
     }
+    const { pairwiseSub, ...responseBody } = result;
+    if (initial.kind === "recover") {
+      void emitSecurityEvent(deps, {
+        type: "account.recovered",
+        sub: pairwiseSub,
+        actor: `user:${pairwiseSub}`,
+      });
+    }
     return c.json(
-      { ok: true, acr: ACR_PASSKEY, ...result },
+      { ok: true, acr: ACR_PASSKEY, ...responseBody },
       initial.kind === "register" ? 201 : 200,
     );
   };

@@ -201,6 +201,107 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '410': { $ref: '#/components/responses/Expired' }
         '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/inline/account/credentials:
+    get:
+      tags: [relying-party]
+      summary: list the signed-in account's credentials — user self-service
+      description: >
+        Browser-callable self-service endpoint. Authenticate with
+        Authorization: Bearer <id_token> verified against the service JWKS
+        (iss=API_ORIGIN, aud=CLIENT_ID, unexpired, resolving to an active
+        user). Returns the account's pairwise sub, username, email,
+        emailVerified, hasPassword, and safe per-credential metadata (ids,
+        device names, transports, backup flags, epoch-ms timestamps); public
+        key material, counters, and password hashes are never exposed.
+      security: [{ bearerIdToken: [] }]
+      responses:
+        '200':
+          description: account credential inventory for the token's subject
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AccountCredentials' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/inline/account/credentials/{credentialId}:
+    delete:
+      tags: [relying-party]
+      summary: revoke one of the signed-in account's own passkeys — user self-service
+      description: >
+        Removes the passkey so it can no longer authenticate. The bearer
+        id_token must carry a fresh auth_time claim (at most 900 seconds old);
+        stale tokens fail with 403 reauth_required — complete a fresh sign-in
+        and retry. Only credentials belonging to the token's subject are
+        revocable. When the target is the final passkey, revocation is allowed
+        only if the user still has a password credential; otherwise the
+        endpoint returns 409 last_credential and full erasure remains
+        DELETE /v1/inline/account.
+      security: [{ bearerIdToken: [] }]
+      parameters:
+        - { name: credentialId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: credential revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, remainingCredentials]
+                properties:
+                  ok: { type: boolean, enum: [true] }
+                  remainingCredentials: { type: integer, minimum: 0 }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/ReauthRequired' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/LastCredential' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/inline/account/recovery-codes/rotate:
+    post:
+      tags: [relying-party]
+      summary: rotate the signed-in account's recovery codes — user self-service
+      description: >
+        Atomically consumes all active recovery codes on the account and mints
+        exactly ten fresh single-use pkr-… codes, returned once in this
+        response — they are stored only as HMAC digests and cannot be fetched
+        again. The bearer id_token must carry a fresh auth_time claim (at most
+        900 seconds old); stale tokens fail with 403 reauth_required.
+      security: [{ bearerIdToken: [] }]
+      responses:
+        '200':
+          description: ten fresh recovery codes, shown exactly once
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RecoveryCodeRotation' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/ReauthRequired' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /v1/inline/account:
+    delete:
+      tags: [relying-party]
+      summary: self-service account erasure — GDPR Art. 17
+      description: >
+        Permanently erases the account identified by the bearer id_token's
+        subject: the user row, passkey credentials, the password credential,
+        recovery codes, email verification rows, and RBAC assignments are
+        deleted (ON DELETE CASCADE); auth_requests keep no user link. The
+        id_token must carry a fresh auth_time claim (at most 900 seconds old);
+        stale tokens fail with 403 reauth_required. This action is
+        irreversible — relying parties should clear their own session and user
+        data afterwards.
+      security: [{ bearerIdToken: [] }]
+      responses:
+        '200':
+          description: account erased
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, erased]
+                properties:
+                  ok: { type: boolean, enum: [true] }
+                  erased: { type: boolean, enum: [true] }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/ReauthRequired' }
+        '429': { $ref: '#/components/responses/RateLimited' }
   /v1/inline/password/register:
     post:
       tags: [relying-party]
@@ -237,8 +338,10 @@ paths:
         Resolves identifier as a normalized username, or as an email only when
         that email is verified on the user row. Unknown identifiers, unverified
         email addresses, inactive users, and wrong passwords all return the same
-        401 invalid_credentials response. A dummy scrypt verification runs when
-        no password credential is available to reduce enumeration timing signal.
+        401 invalid_credentials response. A dummy password-hash verification runs
+        when no password credential is available to reduce enumeration timing
+        signal. Successful logins transparently upgrade legacy scrypt hashes to
+        argon2id.
       requestBody:
         required: true
         content:
@@ -918,6 +1021,20 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/RateLimited' }
   /v1/users/{sub}:
+    get:
+      tags: [operator]
+      summary: get a user descriptor by pairwise sub — server side only
+      security: [{ operatorBearerAuth: [] }]
+      parameters:
+        - { name: sub, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: user descriptor
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserDescriptor' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
     delete:
       tags: [operator]
       summary: erase a user by pairwise sub — GDPR Art. 17 — server side only
@@ -1311,6 +1428,28 @@ components:
         credentials:
           type: array
           items: { $ref: '#/components/schemas/CredentialDescriptor' }
+    AccountCredentials:
+      type: object
+      required: [sub, username, email, emailVerified, hasPassword, credentials]
+      properties:
+        sub: { type: string, description: pairwise subject from the bearer id_token }
+        username: { type: string, nullable: true }
+        email: { type: string, nullable: true }
+        emailVerified: { type: boolean }
+        hasPassword: { type: boolean, description: whether a password credential exists; hashes are never exposed }
+        credentials:
+          type: array
+          items: { $ref: '#/components/schemas/CredentialDescriptor' }
+    RecoveryCodeRotation:
+      type: object
+      required: [recoveryCodes]
+      properties:
+        recoveryCodes:
+          type: array
+          minItems: 10
+          maxItems: 10
+          items: { type: string }
+          description: exactly ten fresh single-use pkr-… codes returned once; stored only as HMAC digests
     RbacName:
       type: string
       pattern: '^[a-z0-9][a-z0-9_.:-]{0,63}$'
@@ -1604,6 +1743,9 @@ components:
       content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
     NotFound:
       description: resource not found
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    ReauthRequired:
+      description: bearer id_token auth_time is older than 900 seconds; complete a fresh sign-in and retry
       content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
     LastCredential:
       description: refusing to revoke the last remaining sign-in credential

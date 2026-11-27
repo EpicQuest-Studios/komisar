@@ -365,6 +365,10 @@ export async function listRolesForGroup(db: Db, groupId: string): Promise<string
 
 // ── password credentials ────────────────────────────────────────────────────
 
+function passwordHashAlgorithm(passwordHash: string): string {
+  return passwordHash.startsWith("$argon2id$") ? "argon2id" : "scrypt";
+}
+
 export async function upsertPasswordCredential(
   db: Db,
   input: {
@@ -391,10 +395,27 @@ export async function upsertPasswordCredential(
     input.id,
     input.userId,
     input.passwordHash,
-    input.algorithm ?? "scrypt",
+    input.algorithm ?? passwordHashAlgorithm(input.passwordHash),
     updatedAt,
     createdAt,
   );
+}
+
+export async function updatePasswordHash(
+  db: Db,
+  userId: string,
+  passwordHash: string,
+): Promise<boolean> {
+  const result = await db.run(
+    `UPDATE password_credentials
+     SET password_hash = ?, algorithm = ?, updated_at = ?
+     WHERE user_id = ?`,
+    passwordHash,
+    passwordHashAlgorithm(passwordHash),
+    now(),
+    userId,
+  );
+  return result.changes === 1;
 }
 
 export async function getPasswordCredentialByUserId(

@@ -2,7 +2,7 @@
 
 **Apache-2.0, single-tenant, API-first authentication service.** Komisar provides inline WebAuthn passkeys, optional username/email + password authentication, passwordless verified-email OTP login, combined multi-method accounts, RBAC roles and groups, keyset-paginated operator inventory and audit, Prometheus metrics, and the `komisarctl` Go TUI/CLI. It runs on Node.js 26+ with zero-config embedded SQLite by default, or as stateless multi-pod replicas on shared PostgreSQL 18 — with no Redis, worker fleet, hosted redirect pages, broker cookies, or multi-tenant control plane.
 
-- **Multi-method and hybrid authentication.** Supports **WebAuthn passkeys**, **username / verified-email + password (`scrypt`)**, **passwordless verified-email OTP login**, **email verification**, and **10 single-use recovery codes**. Accounts can start with passkeys or passwords, cross-enroll either factor later, and sign in with **a passkey, a password, or a verified email code** under the same pairwise `sub`.
+- **Multi-method and hybrid authentication.** Supports **WebAuthn passkeys**, **username / verified-email + password (`argon2id`)**, **passwordless verified-email OTP login**, **email verification**, and **10 single-use recovery codes**. Accounts can start with passkeys or passwords, cross-enroll either factor later, and sign in with **a passkey, a password, or a verified email code** under the same pairwise `sub`.
 - **Origin-native, API-first flows.** Ceremonies and auth endpoints run directly on your relying-party origin (`RP_ID_MODE=origin` by default, or `configured` for parent-domain `*.example.com` SaaS subdomains) with no hosted `/authorize` redirects or broker cookies.
 - **Registration & invite gating.** `REGISTRATION_MODE=open|invite|closed` gates new-user registration for both passkey and password flows; invite mode uses atomically consumed single-use `pki_…` tokens.
 - **RBAC roles, groups, and `komisarctl`.** Canonical roles and groups with group-to-role inheritance, effective `roles` + `groups` claims in `id_token`, keyset-paginated `/v1/users`, `/v1/roles`, `/v1/groups`, `/v1/invites`, `/v1/audit`, `/v1/stats`, and the `komisarctl` operator TUI/CLI.
@@ -33,6 +33,7 @@ After token verification your backend owns the session entirely: Komisar stores 
 - [RBAC roles, groups, and `komisarctl`](#rbac-roles-groups-and-komisarctl)
 - [Credential lifecycle](#credential-lifecycle)
 - [Account & credential management](docs/account-management.md)
+- [Secret rotation & migration](docs/secret-rotation.md)
 - [Configuration](#configuration)
 - [HTTP surface](#http-surface)
 - [Email delivery and verification](#email-delivery-and-verification)
@@ -210,7 +211,7 @@ EMAIL_VERIFICATION_TTL_SECONDS=900
 
 `POST /v1/inline/password/register` requires a username or email plus password and honors `REGISTRATION_MODE` (including atomic invite consumption). It returns the same inline authorization-code shape as passkey ceremonies; exchange that code at `/v1/token`. Usernames are normalized lowercase and unique. Email is stored on the user only after verification, so unverified email can never sign in or silently link identities.
 
-`POST /v1/inline/password/login` resolves a username or a **verified** email. Unknown users, unverified email, inactive accounts, and wrong passwords all return generic `401 invalid_credentials`; dummy scrypt work is performed on missing credentials to reduce enumeration timing. `POST /v1/inline/password/reset/start` always returns 202 and sends a one-time `prt_…` email token only when an active verified-email account exists; `/reset/confirm` atomically consumes it.
+`POST /v1/inline/password/login` resolves a username or a **verified** email. Unknown users, unverified email, inactive accounts, and wrong passwords all return generic `401 invalid_credentials`; dummy argon2id work is performed on missing credentials to reduce enumeration timing, and successful logins transparently rehash legacy `scrypt` credentials to argon2id. `POST /v1/inline/password/reset/start` always returns 202 and sends a one-time `prt_…` email token only when an active verified-email account exists; `/reset/confirm` atomically consumes it.
 
 Passwordless email login uses the same verified-email trust boundary. `POST /v1/inline/email/login/start` accepts `{ email, redirect_uri, code_challenge, state?, nonce? }`, validates the allowlisted redirect/Origin pair, rate-limits by IP and normalized email hash, and always returns `202 { "ok": true }` for well-formed requests. A one-time `eml_…` code is dispatched only when an active user already has that **verified** email. `POST /v1/inline/email/login/confirm` consumes that code atomically and returns the usual authorization-code payload; exchange it at `/v1/token` with the same `code_verifier`. The resulting ES256 token uses `acr=urn:komisar:acr:email`, `amr=["otp"]`, and the account's unchanged pairwise `sub`.
 
@@ -391,7 +392,7 @@ See [.env.example](.env.example). Important values:
 | `EMAIL_WEBHOOK_URL` | unset | required when `EMAIL_PROVIDER=webhook` |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error` |
 
-The JWKS ES256 keypair is generated automatically on first boot. The private JWK is envelope-encrypted at rest with a key derived from `JWKS_ENCRYPTION_KEY`; public keys are served from `/.well-known/jwks.json`. To rotate the encryption key, set `JWKS_ENCRYPTION_KEY` to the new secret and `JWKS_ENCRYPTION_KEY_PREVIOUS` to the retired one — the stored key is re-encrypted on first use (serialized across pods by the bootstrap advisory lock), after which `JWKS_ENCRYPTION_KEY_PREVIOUS` can be removed.
+The JWKS ES256 keypair is generated automatically on first boot. The private JWK is envelope-encrypted at rest with a key derived from `JWKS_ENCRYPTION_KEY`; public keys are served from `/.well-known/jwks.json`. To rotate the encryption key, set `JWKS_ENCRYPTION_KEY` to the new secret and `JWKS_ENCRYPTION_KEY_PREVIOUS` to the retired one — the stored key is re-encrypted on first use (serialized across pods by the bootstrap advisory lock), after which `JWKS_ENCRYPTION_KEY_PREVIOUS` can be removed. See [docs/secret-rotation.md](docs/secret-rotation.md) for the full procedure plus `OPERATOR_TOKEN`/`CLIENT_SECRET` rotation and the `APP_SUB_PEPPER` migration runbook.
 
 ## HTTP surface
 
@@ -422,7 +423,7 @@ The authoritative machine-readable contract is [openapi/openapi.yaml](openapi/op
 
 ## Proof-of-work abuse protection
 
-`POW_ENABLED=true` optionally gates unauthenticated initiation endpoints behind Hashcash-style proof-of-work: clients must find a decimal `nonce` for which `SHA-256("<challenge>.<nonce>")` has at least `POW_DIFFICULTY` leading zero bits, then submit `<challengeId>.<nonce>` in the `pow` field of the request. Verification costs the server a single SHA-256 while solving costs the client roughly `2^difficulty` hashes, which protects scrypt password verification, outbound email quota, and database rows from free abuse.
+`POW_ENABLED=true` optionally gates unauthenticated initiation endpoints behind Hashcash-style proof-of-work: clients must find a decimal `nonce` for which `SHA-256("<challenge>.<nonce>")` has at least `POW_DIFFICULTY` leading zero bits, then submit `<challengeId>.<nonce>` in the `pow` field of the request. Verification costs the server a single SHA-256 while solving costs the client roughly `2^difficulty` hashes, which protects password-hash verification, outbound email quota, and database rows from free abuse.
 
 `POW_PROTECT` selects the protected flow groups:
 
@@ -449,5 +450,5 @@ Difficulty tuning: each additional bit doubles client cost. 16 bits is a light d
 - `ALLOWED_ORIGINS` is exact-origin matching. Browser `Origin` must match the `redirect_uri` origin.
 - PKCE S256 is mandatory; authorization codes are single-use and expire quickly.
 - Inline ceremony completion requires the opaque `bindToken` returned by the options call.
-- Rotate `APP_SUB_PEPPER` only with a migration plan: it changes pairwise subjects. Rotate `JWKS_ENCRYPTION_KEY` by setting `JWKS_ENCRYPTION_KEY_PREVIOUS` to the retired key; without it, existing private JWKS keys become undecryptable.
+- Rotate `APP_SUB_PEPPER` only with a migration plan: it changes pairwise subjects. Rotate `JWKS_ENCRYPTION_KEY` by setting `JWKS_ENCRYPTION_KEY_PREVIOUS` to the retired key; without it, existing private JWKS keys become undecryptable. [docs/secret-rotation.md](docs/secret-rotation.md) has the step-by-step procedures.
 - The service is single-tenant by design. Use one deployment per relying-party application: SQLite for a single pod, PostgreSQL when scaling horizontally across multiple pods.

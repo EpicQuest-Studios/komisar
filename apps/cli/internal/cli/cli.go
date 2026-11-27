@@ -38,10 +38,18 @@ System and discovery:
 Users:
   komisarctl users list [--limit n] [--cursor cursor] [--sort created_at|username|email] [--order asc|desc] [--status status] [--q query]
   komisarctl users resolve <user>
+  komisarctl users get <sub>
   komisarctl users credentials <user>
   komisarctl users revoke-credential <user> <credentialId>
   komisarctl users set-password <user> --password <password> [--username <username>]
+  komisarctl users verify-email --sub <sub> [--email <email>]
   komisarctl users erase <user>
+
+Account (end-user self-service, authenticated by the user's id_token):
+  komisarctl account credentials --id-token <token>
+  komisarctl account revoke <credentialId> --id-token <token>
+  komisarctl account rotate-recovery-codes --id-token <token>
+  komisarctl account delete --id-token <token>
 
 Roles:
   komisarctl roles list [--limit n] [--cursor cursor] [--sort name|created_at] [--order asc|desc] [--q query]
@@ -78,9 +86,10 @@ Configuration:
 Global options:
   --profile name          use a named configuration profile
   --url URL               API base URL (default http://localhost:3000)
-  --client-id id          relying-party client id (users set-password only)
+  --client-id id          relying-party client id (users set-password/verify-email only)
   --client-secret key     relying-party client secret (never printed)
   --operator-token token  operator bearer token for the management API (never printed)
+  --id-token token        end-user id_token for account self-service commands (never printed)
   --json                  print machine-readable JSON
   -h, --help              print this help
   --version               print version
@@ -88,12 +97,15 @@ Global options:
 Environment:
   KOMISAR_URL, KOMISAR_CLIENT_ID, KOMISAR_CLIENT_SECRET, KOMISAR_OPERATOR_TOKEN
   KOMISAR_PROFILE, KOMISAR_THEME, KOMISAR_DEFAULT_LIMIT, KOMISAR_CONFIG
+  KOMISAR_ID_TOKEN, KOMISAR_USER_PASSWORD
   Generic fallbacks: CLIENT_ID, CLIENT_SECRET, OPERATOR_TOKEN
 
 The operator token authorizes the management surface (/v1/users, /v1/roles,
 /v1/groups, /v1/invites, /v1/audit, /v1/stats, /metrics). The RP client
-credentials only remain in use for "users set-password"
-(POST /v1/inline/password/set).
+credentials remain in use for "users set-password"
+(POST /v1/inline/password/set) and "users verify-email"
+(POST /v1/inline/email/verify/start). "account" commands authenticate with the
+end user's id_token (--id-token or KOMISAR_ID_TOKEN) instead.
 
 User identifiers may be a pairwise sub, username, or verified email address.
 `
@@ -148,6 +160,9 @@ var valueFlags = map[string]bool{
 	"password":           true,
 	"name":               true,
 	"client-secret-env":  true,
+	"sub":                true,
+	"email":              true,
+	"id-token":           true,
 }
 
 var boolFlags = map[string]bool{
@@ -446,30 +461,35 @@ func Run(ctx context.Context, argv []string, runtime *Runtime) int {
 	}
 	resource := parsed.positionals[0]
 	publicResource := resource == "discovery" || resource == "jwks"
-	// `users set-password` is the one command that still authenticates with the
-	// RP client credentials (POST /v1/inline/password/set) and does not call an
-	// operator endpoint.
-	needsRpClient := resource == "users" && len(parsed.positionals) > 1 && parsed.positionals[1] == "set-password"
-	if !publicResource && !needsRpClient && resolved.OperatorToken == "" {
+	// `users set-password` and `users verify-email` authenticate with the RP
+	// client credentials (/v1/inline/password/set and /v1/inline/email/verify/
+	// start) and do not call an operator endpoint.
+	needsRpClient := resource == "users" && len(parsed.positionals) > 1 &&
+		(parsed.positionals[1] == "set-password" || parsed.positionals[1] == "verify-email")
+	// `account` commands authenticate with the end user's id_token, which is
+	// validated inside accountCommand to keep the missing-token error a usage error.
+	selfService := resource == "account"
+	if !publicResource && !needsRpClient && !selfService && resolved.OperatorToken == "" {
 		fmt.Fprintln(stderr(runtime), "error: missing operator token; configure a profile or use --operator-token / KOMISAR_OPERATOR_TOKEN")
 		return 2
 	}
 	if needsRpClient && (resolved.ClientID == "" || resolved.ClientSecret == "") {
-		fmt.Fprintln(stderr(runtime), "error: missing client credentials; users set-password uses RP client auth — configure a profile or use --client-id/--client-secret")
+		fmt.Fprintln(stderr(runtime), "error: missing client credentials; users set-password and users verify-email use RP client auth — configure a profile or use --client-id/--client-secret")
 		return 2
 	}
 	if parsed.values["limit"] == "" {
 		parsed.values["limit"] = strconv.Itoa(resolved.DefaultLimit)
 	}
+	secretValues := []string{resolved.ClientSecret, resolved.OperatorToken, parsed.values["id-token"], envOrDefault(runtime)("KOMISAR_ID_TOKEN")}
 	result, err := execute(ctx, api, parsed, envOrDefault(runtime))
 	if err != nil {
 		var usageErr *usageError
 		if errors.As(err, &usageErr) {
 			fmt.Fprint(stderr(runtime), usage)
-			fmt.Fprintln(stderr(runtime), "error:", redact(err.Error(), resolved.ClientID, resolved.ClientSecret, resolved.OperatorToken))
+			fmt.Fprintln(stderr(runtime), "error:", redact(err.Error(), resolved.ClientID, secretValues...))
 			return 2
 		}
-		fmt.Fprintln(stderr(runtime), "error:", redact(err.Error(), resolved.ClientID, resolved.ClientSecret, resolved.OperatorToken))
+		fmt.Fprintln(stderr(runtime), "error:", redact(err.Error(), resolved.ClientID, secretValues...))
 		return 1
 	}
 	if parsed.bools["json"] {

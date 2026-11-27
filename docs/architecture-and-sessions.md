@@ -664,6 +664,78 @@ all three triggers sharing `revokeSessionsForSub`, Komisar-side state changes
 and local policy decisions converge on one code path — which is the whole
 point of keeping the sub index.
 
+## Signed security-event webhooks
+
+The audit poller in phase 4 is pull-based. `EVENT_WEBHOOK_URL` +
+`EVENT_WEBHOOK_SECRET` add the complementary **push** channel: when both are
+set, Komisar POSTs a signed JSON event to the configured endpoint as session-
+relevant security events occur. Setting the URL without the secret fails
+startup validation; the secret must be at least 16 characters (24 in
+production).
+
+Each delivery is a `POST` with `content-type: application/json` and an
+`X-Komisar-Signature` header. The body is a single event object:
+
+```json
+{
+  "id": "018e9f3a-…",                  // uuidv7 event id — dedupe key
+  "type": "credential.revoked",        // same action vocabulary as /v1/audit
+  "occurredAt": "2026-11-27T12:00:00.000Z", // ISO-8601 timestamp
+  "sub": "pairwise-sub",               // subject the event concerns
+  "actor": "operator",                 // actor that triggered the event
+  "data": { "credentialId": "cred-9" } // optional event-specific details
+}
+```
+
+The `X-Komisar-Signature` header has the form `t=<unix_seconds>,v1=<hex>`
+where `v1` is the HMAC-SHA256 (hex) of the string `"<t>.<raw_request_body>"`
+keyed with `EVENT_WEBHOOK_SECRET`. Receivers must recompute the MAC over the
+**raw** body — do not re-serialize a parsed JSON object, since key order and
+whitespace change the bytes — compare in constant time, and enforce a
+freshness window on `t` (e.g. ±5 minutes) to bound replays:
+
+```typescript
+import { createHmac, timingSafeEqual } from "node:crypto";
+
+function verifyKomisarSignature(
+  header: string | undefined,
+  rawBody: string,
+  secret: string,
+  toleranceSeconds = 300,
+): boolean {
+  const match = /^t=(\d+),v1=([0-9a-f]{64})$/.exec(header ?? "");
+  if (!match) return false;
+  const [, t, v1] = match;
+  if (Math.abs(Date.now() / 1000 - Number(t)) > toleranceSeconds) return false;
+  const expected = createHmac("sha256", secret)
+    .update(`${t}.${rawBody}`)
+    .digest("hex");
+  return timingSafeEqual(Buffer.from(v1, "hex"), Buffer.from(expected, "hex"));
+}
+```
+
+Event `type` values use the same action vocabulary as the audit log — see the
+session-relevant actions table under [audit-driven eviction](#4-audit-driven-eviction):
+`user.erased`, `credential.revoked`, `credential.enrolled`,
+`credential.added`, `account.recovered`, `credentials.purged_on_recovery`,
+`password.reset`, `password.set`, `user.role.assigned`, `user.role.revoked`,
+`user.group.assigned`, `user.group.revoked`, `group.role.assigned`,
+`group.role.revoked`, and `token.exchanged`.
+
+Delivery properties to design around:
+
+- **At-most-once, fire-and-forget.** Each event is delivered at most once,
+  asynchronously off the request path, with a 5-second timeout and no
+  redirects (`redirect: "error"`). There are no retries in this foundation —
+  a failed delivery is logged on the Komisar side and lost. Keep the audit
+  poller as the durable channel and treat webhook events as latency wins, or
+  reconcile gaps by falling back to `GET /v1/audit`.
+- **Dedupe by `id`.** Combine webhook events with audit-poll events in the
+  same eviction path; both feeds describe the same underlying occurrences.
+- **Never log the secret.** `EVENT_WEBHOOK_SECRET` is a shared symmetric
+  credential — rotate it like `OPERATOR_TOKEN`, and keep it out of receiver
+  logs just as Komisar keeps it out of its own.
+
 ## Related documents
 
 - [docs/account-management.md](account-management.md) — account lifecycle:

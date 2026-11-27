@@ -32,6 +32,7 @@ import { clientCredentialsValid, parseBasicAuth } from "../lib/rp-auth.js";
 import { authenticateOperator } from "../lib/operator-auth.js";
 import { abortTx, transact } from "../lib/tx.js";
 import { resolveUserBySub } from "../lib/user-resolution.js";
+import { emitSecurityEvent } from "../lib/webhooks.js";
 
 const err = (code: string, message: string) => ({
   error: { code, message },
@@ -59,7 +60,7 @@ function operatorAuthorized(
 
 // The service is single-tenant. Pairwise subjects are resolved through the
 // indexed users.pairwise_sub column, with a lazy legacy-row backfill fallback.
-function credentialDescriptor(row: {
+export function credentialDescriptor(row: {
   credential_id: string;
   device_name: string | null;
   transports: string;
@@ -222,6 +223,30 @@ export function tokenRoutes(deps: AppDeps) {
     });
   });
 
+  // Operator-authenticated user descriptor lookup by pairwise subject.
+  app.get("/v1/users/:sub", async (c) => {
+    const sub = c.req.param("sub");
+    if (!operatorAuthorized(c, deps)) {
+      return c.json(err("unauthorized", "invalid operator token"), 401);
+    }
+    const user = await resolveUserBySub(deps, sub);
+    if (!user) return c.json(err("not_found", "user not found"), 404);
+    const [credentials, passwordCred] = await Promise.all([
+      listCredentialsForUser(deps.db, user.id),
+      getPasswordCredentialByUserId(deps.db, user.id),
+    ]);
+    return c.json({
+      sub,
+      username: user.username,
+      email: user.email,
+      emailVerified: user.email !== null && user.email_verified_at !== null,
+      status: user.status,
+      createdAt: user.created_at,
+      hasPassword: Boolean(passwordCred),
+      passkeyCount: credentials.length,
+    });
+  });
+
   // Operator-driven GDPR Art. 17 erasure by pairwise subject.
   app.delete("/v1/users/:sub", async (c) => {
     const sub = c.req.param("sub");
@@ -239,6 +264,7 @@ export function tokenRoutes(deps: AppDeps) {
       return ok;
     });
     if (!deleted) return c.json(err("not_found", "user not found"), 404);
+    void emitSecurityEvent(deps, { type: "user.erased", sub, actor: "operator" });
     return c.json({ ok: true });
   });
 
@@ -305,6 +331,12 @@ export function tokenRoutes(deps: AppDeps) {
       }
       return c.json(err("not_found", "credential not found"), 404);
     }
+    void emitSecurityEvent(deps, {
+      type: "credential.revoked",
+      sub,
+      actor: "operator",
+      data: { credentialId },
+    });
     return c.json({ ok: true, remainingCredentials: result.remaining });
   });
 

@@ -38,6 +38,7 @@ import { authenticateOperator } from "../lib/operator-auth.js";
 import { cursorQueryParam, limitQueryParam, orderQueryParam } from "../lib/list-query.js";
 import { abortTx, transact } from "../lib/tx.js";
 import { pairwiseSubForUser, resolveUserBySub, resolveUserBySubInDb } from "../lib/user-resolution.js";
+import { emitSecurityEvent } from "../lib/webhooks.js";
 
 const err = (code: string, message: string) => ({
   error: { code, message },
@@ -389,6 +390,12 @@ export function rbacRoutes(deps: AppDeps) {
     if ("error" in revoked) {
       return c.json(err("not_found", "user role assignment not found"), 404);
     }
+    void emitSecurityEvent(deps, {
+      type: "user.role.revoked",
+      sub,
+      actor,
+      data: { role: roleName },
+    });
     return c.json({ ok: true });
   });
 
@@ -439,6 +446,12 @@ export function rbacRoutes(deps: AppDeps) {
     if ("error" in revoked) {
       return c.json(err("not_found", "user group assignment not found"), 404);
     }
+    void emitSecurityEvent(deps, {
+      type: "user.group.revoked",
+      sub,
+      actor,
+      data: { group: groupName },
+    });
     return c.json({ ok: true });
   });
 
