@@ -25,7 +25,7 @@ import { adminRoutes } from "./routes/admin.js";
 import { metricsMiddleware, renderPrometheusMetrics } from "./lib/metrics.js";
 import { createEmailProvider, type EmailProvider } from "./lib/email.js";
 import { reqMeta } from "./lib/audit.js";
-import { authenticateRpClient } from "./lib/rp-auth.js";
+import { authenticateOperator } from "./lib/operator-auth.js";
 
 export interface AppDeps {
   env: Env;
@@ -78,7 +78,8 @@ passkey-gated two-phase ceremony at /v1/inline/credentials/add/* so a signed-in
 user can enroll additional passkeys (phone + laptop) on the same sub.
 
 Recovery revokes all prior credentials by default (revoke_existing=true at the
-recover/options step). RP-authenticated server-to-server management: GET
+recover/options step). Operator-token-authenticated server-to-server management
+(Authorization: Bearer <OPERATOR_TOKEN>): GET
 /v1/users/:sub/credentials (safe metadata incl. deviceName, createdAt,
 lastUsedAt), DELETE /v1/users/:sub/credentials/:credentialId (409
 last_credential protects the final sign-in method), DELETE /v1/users/:sub for erasure.
@@ -97,7 +98,8 @@ and metrics).
 
 REGISTRATION_MODE=open|invite|closed gates only new-user registration; sign-in,
 recovery, and passkey-gated credential-add remain available in every mode. In
-invite mode the RP mints single-use pki_… tokens with POST /v1/invites (optional
+invite mode operators mint single-use pki_… tokens with POST /v1/invites
+(Authorization: Bearer <OPERATOR_TOKEN>; optional
 expires_in_seconds and label; raw token returned once), inspects metadata with
 GET /v1/invites, and revokes unused tokens with DELETE /v1/invites/:inviteId.
 Browser registration passes invite_token (or inviteToken in the headless SDK);
@@ -456,9 +458,9 @@ export function buildApp(
   );
 
   app.get("/metrics", async (c) => {
-    if (!(await authenticateRpClient(c, runtimeDeps)).authorized) {
+    if (!authenticateOperator(c, runtimeDeps).authorized) {
       return c.json(
-        { error: { code: "invalid_client", message: "unknown client credentials" } },
+        { error: { code: "unauthorized", message: "invalid operator token" } },
         401,
       );
     }

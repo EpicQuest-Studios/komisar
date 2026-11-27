@@ -69,25 +69,31 @@ Invites and audit:
   komisarctl audit list [--limit n] [--cursor cursor] [--action action] [--actor actor] [--target target] [--from epoch-ms] [--to epoch-ms] [--order asc|desc]
 
 Configuration:
-  komisarctl config init [--name local] [--url URL] [--client-id id] [--client-secret-env ENV]
+  komisarctl config init [--name local] [--url URL] [--client-id id] [--client-secret-env ENV] [--operator-token-env ENV]
   komisarctl config list
   komisarctl config use <profile>
   komisarctl config set <key> <value>
   komisarctl config show
 
 Global options:
-  --profile name       use a named configuration profile
-  --url URL            API base URL (default http://localhost:3000)
-  --client-id id       relying-party client id
-  --client-secret key  relying-party client secret (never printed)
-  --json               print machine-readable JSON
-  -h, --help           print this help
-  --version            print version
+  --profile name          use a named configuration profile
+  --url URL               API base URL (default http://localhost:3000)
+  --client-id id          relying-party client id (users set-password only)
+  --client-secret key     relying-party client secret (never printed)
+  --operator-token token  operator bearer token for the management API (never printed)
+  --json                  print machine-readable JSON
+  -h, --help              print this help
+  --version               print version
 
 Environment:
-  KOMISAR_URL, KOMISAR_CLIENT_ID, KOMISAR_CLIENT_SECRET, KOMISAR_PROFILE
-  KOMISAR_THEME, KOMISAR_DEFAULT_LIMIT, KOMISAR_CONFIG
-  Generic fallbacks: CLIENT_ID, CLIENT_SECRET
+  KOMISAR_URL, KOMISAR_CLIENT_ID, KOMISAR_CLIENT_SECRET, KOMISAR_OPERATOR_TOKEN
+  KOMISAR_PROFILE, KOMISAR_THEME, KOMISAR_DEFAULT_LIMIT, KOMISAR_CONFIG
+  Generic fallbacks: CLIENT_ID, CLIENT_SECRET, OPERATOR_TOKEN
+
+The operator token authorizes the management surface (/v1/users, /v1/roles,
+/v1/groups, /v1/invites, /v1/audit, /v1/stats, /metrics). The RP client
+credentials only remain in use for "users set-password"
+(POST /v1/inline/password/set).
 
 User identifiers may be a pairwise sub, username, or verified email address.
 `
@@ -116,30 +122,32 @@ type parsedArgs struct {
 }
 
 var valueFlags = map[string]bool{
-	"url":               true,
-	"client-id":         true,
-	"client-secret":     true,
-	"profile":           true,
-	"theme":             true,
-	"default-limit":     true,
-	"description":       true,
-	"limit":             true,
-	"cursor":            true,
-	"sort":              true,
-	"order":             true,
-	"q":                 true,
-	"status":            true,
-	"label":             true,
-	"expires-in":        true,
-	"action":            true,
-	"actor":             true,
-	"target":            true,
-	"from":              true,
-	"to":                true,
-	"username":          true,
-	"password":          true,
-	"name":              true,
-	"client-secret-env": true,
+	"url":                true,
+	"client-id":          true,
+	"client-secret":      true,
+	"operator-token":     true,
+	"operator-token-env": true,
+	"profile":            true,
+	"theme":              true,
+	"default-limit":      true,
+	"description":        true,
+	"limit":              true,
+	"cursor":             true,
+	"sort":               true,
+	"order":              true,
+	"q":                  true,
+	"status":             true,
+	"label":              true,
+	"expires-in":         true,
+	"action":             true,
+	"actor":              true,
+	"target":             true,
+	"from":               true,
+	"to":                 true,
+	"username":           true,
+	"password":           true,
+	"name":               true,
+	"client-secret-env":  true,
 }
 
 var boolFlags = map[string]bool{
@@ -254,7 +262,7 @@ func newClient(runtime *Runtime) func(config.Resolved) (client.OperatorAPI, erro
 		return runtime.NewClient
 	}
 	return func(resolved config.Resolved) (client.OperatorAPI, error) {
-		return client.New(resolved.URL, resolved.ClientID, resolved.ClientSecret)
+		return client.New(resolved.URL, resolved.ClientID, resolved.ClientSecret, resolved.OperatorToken)
 	}
 }
 
@@ -284,11 +292,12 @@ func defaultLaunchTUI(ctx context.Context, runtime *Runtime) func(context.Contex
 
 func flagsFromParsed(parsed parsedArgs) config.Flags {
 	flags := config.Flags{
-		URL:          parsed.values["url"],
-		ClientID:     parsed.values["client-id"],
-		ClientSecret: parsed.values["client-secret"],
-		Profile:      parsed.values["profile"],
-		Theme:        parsed.values["theme"],
+		URL:           parsed.values["url"],
+		ClientID:      parsed.values["client-id"],
+		ClientSecret:  parsed.values["client-secret"],
+		OperatorToken: parsed.values["operator-token"],
+		Profile:       parsed.values["profile"],
+		Theme:         parsed.values["theme"],
 	}
 	if raw := parsed.values["default-limit"]; raw != "" {
 		parsedLimit, err := strconv.Atoi(raw)
@@ -343,22 +352,27 @@ func writeHuman(w io.Writer, text string) {
 	fmt.Fprintln(w, text)
 }
 
-func redact(text, clientID, secret string) string {
-	if secret == "" || text == "" {
+func redact(text, clientID string, secrets ...string) string {
+	if text == "" {
 		return text
 	}
-	encodedSecret := url.QueryEscape(secret)
-	variants := []string{
-		secret,
-		encodedSecret,
-		base64.StdEncoding.EncodeToString([]byte(secret)),
-		base64.StdEncoding.EncodeToString([]byte(clientID + ":" + secret)),
-		base64.StdEncoding.EncodeToString([]byte(url.QueryEscape(clientID) + ":" + encodedSecret)),
-	}
 	out := text
-	for _, variant := range variants {
-		if variant != "" {
-			out = strings.ReplaceAll(out, variant, "<redacted>")
+	for _, secret := range secrets {
+		if secret == "" {
+			continue
+		}
+		encodedSecret := url.QueryEscape(secret)
+		variants := []string{
+			secret,
+			encodedSecret,
+			base64.StdEncoding.EncodeToString([]byte(secret)),
+			base64.StdEncoding.EncodeToString([]byte(clientID + ":" + secret)),
+			base64.StdEncoding.EncodeToString([]byte(url.QueryEscape(clientID) + ":" + encodedSecret)),
+		}
+		for _, variant := range variants {
+			if variant != "" {
+				out = strings.ReplaceAll(out, variant, "<redacted>")
+			}
 		}
 	}
 	return out
@@ -431,9 +445,17 @@ func Run(ctx context.Context, argv []string, runtime *Runtime) int {
 		return 2
 	}
 	resource := parsed.positionals[0]
-	publicResource := resource == "discovery" || resource == "jwks" || resource == "metrics"
-	if !publicResource && (resolved.ClientID == "" || resolved.ClientSecret == "") {
-		fmt.Fprintln(stderr(runtime), "error: missing client credentials; configure a profile or use --client-id/--client-secret")
+	publicResource := resource == "discovery" || resource == "jwks"
+	// `users set-password` is the one command that still authenticates with the
+	// RP client credentials (POST /v1/inline/password/set) and does not call an
+	// operator endpoint.
+	needsRpClient := resource == "users" && len(parsed.positionals) > 1 && parsed.positionals[1] == "set-password"
+	if !publicResource && !needsRpClient && resolved.OperatorToken == "" {
+		fmt.Fprintln(stderr(runtime), "error: missing operator token; configure a profile or use --operator-token / KOMISAR_OPERATOR_TOKEN")
+		return 2
+	}
+	if needsRpClient && (resolved.ClientID == "" || resolved.ClientSecret == "") {
+		fmt.Fprintln(stderr(runtime), "error: missing client credentials; users set-password uses RP client auth — configure a profile or use --client-id/--client-secret")
 		return 2
 	}
 	if parsed.values["limit"] == "" {
@@ -444,10 +466,10 @@ func Run(ctx context.Context, argv []string, runtime *Runtime) int {
 		var usageErr *usageError
 		if errors.As(err, &usageErr) {
 			fmt.Fprint(stderr(runtime), usage)
-			fmt.Fprintln(stderr(runtime), "error:", redact(err.Error(), resolved.ClientID, resolved.ClientSecret))
+			fmt.Fprintln(stderr(runtime), "error:", redact(err.Error(), resolved.ClientID, resolved.ClientSecret, resolved.OperatorToken))
 			return 2
 		}
-		fmt.Fprintln(stderr(runtime), "error:", redact(err.Error(), resolved.ClientID, resolved.ClientSecret))
+		fmt.Fprintln(stderr(runtime), "error:", redact(err.Error(), resolved.ClientID, resolved.ClientSecret, resolved.OperatorToken))
 		return 1
 	}
 	if parsed.bools["json"] {

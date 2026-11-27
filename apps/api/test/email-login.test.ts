@@ -51,13 +51,14 @@ async function createHarness(
     CLIENT_ID: "default",
     CLIENT_SECRET: "dev-client-secret-change-me",
     APP_SUB_PEPPER: "dev-only-change-me-32-bytes-minimum!!",
+    JWKS_ENCRYPTION_KEY: "dev-jwks-key-change-me-32-bytes-min!!",
     EMAIL_AUTH_ENABLED: true,
     EMAIL_PROVIDER: "webhook",
     EMAIL_WEBHOOK_URL: "https://mailer.example.com/hook",
     ...overrides,
   });
   const db = await createDb(env.DATABASE_URL);
-  await ensureSigningKey(db, env.APP_SUB_PEPPER);
+  await ensureSigningKey(db, env.JWKS_ENCRYPTION_KEY, env.JWKS_ENCRYPTION_KEY_PREVIOUS);
   const email = new CaptureEmailProvider();
   const app = buildApp(
     { env, db, email },

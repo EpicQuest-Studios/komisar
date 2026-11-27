@@ -14,31 +14,45 @@ describe("OpenTelemetry metrics", () => {
     await shutdownOtelMetrics();
   });
 
-  it("enables OTLP export only when an endpoint is set outside test/disabled mode", () => {
+  it("enables OTLP export only when KOMISAR_OTEL=enabled outside test/disabled mode", () => {
     expect(isOtelMetricsEnabled({ NODE_ENV: "production" })).toBe(false);
     expect(
       isOtelMetricsEnabled({
         NODE_ENV: "production",
         OTEL_EXPORTER_OTLP_ENDPOINT: "http://collector:4318",
       }),
-    ).toBe(true);
+    ).toBe(false);
     expect(
       isOtelMetricsEnabled({
         NODE_ENV: "production",
-        OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: "http://collector:4318/v1/metrics",
+        KOMISAR_OTEL: "disabled",
+        OTEL_EXPORTER_OTLP_ENDPOINT: "http://collector:4318",
+      }),
+    ).toBe(false);
+    expect(
+      isOtelMetricsEnabled({
+        NODE_ENV: "production",
+        KOMISAR_OTEL: "enabled",
       }),
     ).toBe(true);
     expect(
       isOtelMetricsEnabled({
         NODE_ENV: "production",
+        KOMISAR_OTEL: "ENABLED",
         OTEL_EXPORTER_OTLP_ENDPOINT: "http://collector:4318",
+      }),
+    ).toBe(true);
+    expect(
+      isOtelMetricsEnabled({
+        NODE_ENV: "production",
+        KOMISAR_OTEL: "enabled",
         OTEL_SDK_DISABLED: "true",
       }),
     ).toBe(false);
     expect(
       isOtelMetricsEnabled({
         NODE_ENV: "test",
-        OTEL_EXPORTER_OTLP_ENDPOINT: "http://collector:4318",
+        KOMISAR_OTEL: "enabled",
       }),
     ).toBe(false);
   });

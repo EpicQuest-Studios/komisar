@@ -1,0 +1,6 @@
+# Local install/build artifacts when examples are run inside this checkout.
+# (node_modules/, dist/, build/, *.tsbuildinfo are covered by the root .gitignore)
+.venv/
+__pycache__/
+target/
+komisar-backend-example-go

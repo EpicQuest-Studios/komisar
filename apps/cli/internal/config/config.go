@@ -26,13 +26,17 @@ const (
 // Profile describes one named Komisar instance. Client secrets are
 // normally indirections through ClientSecretEnv; ClientSecret exists only as an
 // explicit local-development opt-in and is never rendered by the CLI or TUI.
+// OperatorToken/OperatorTokenEnv mirror that pattern for the operator bearer
+// token that authorizes the management surface.
 type Profile struct {
-	URL             string `json:"url"`
-	ClientID        string `json:"clientId"`
-	ClientSecretEnv string `json:"clientSecretEnv,omitempty"`
-	ClientSecret    string `json:"clientSecret,omitempty"`
-	Theme           string `json:"theme,omitempty"`
-	DefaultLimit    int    `json:"defaultLimit,omitempty"`
+	URL              string `json:"url"`
+	ClientID         string `json:"clientId"`
+	ClientSecretEnv  string `json:"clientSecretEnv,omitempty"`
+	ClientSecret     string `json:"clientSecret,omitempty"`
+	OperatorTokenEnv string `json:"operatorTokenEnv,omitempty"`
+	OperatorToken    string `json:"operatorToken,omitempty"`
+	Theme            string `json:"theme,omitempty"`
+	DefaultLimit     int    `json:"defaultLimit,omitempty"`
 }
 
 // File is the on-disk ~/.config/komisarctl/config.json schema.
@@ -48,6 +52,7 @@ type Flags struct {
 	URL               string
 	ClientID          string
 	ClientSecret      string
+	OperatorToken     string
 	Profile           string
 	Theme             string
 	DefaultLimit      int
@@ -57,12 +62,13 @@ type Flags struct {
 // Resolved is the effective configuration after applying flag > environment >
 // active profile > defaults precedence.
 type Resolved struct {
-	ProfileName  string
-	URL          string
-	ClientID     string
-	ClientSecret string
-	Theme        string
-	DefaultLimit int
+	ProfileName   string
+	URL           string
+	ClientID      string
+	ClientSecret  string
+	OperatorToken string
+	Theme         string
+	DefaultLimit  int
 }
 
 // NewFile returns an empty configuration file with a non-nil profile map.
@@ -276,6 +282,12 @@ func Resolve(file *File, flags Flags, getenv func(string) string) (Resolved, err
 	if resolved.ClientSecret == "" {
 		resolved.ClientSecret = profile.ClientSecret
 	}
+	if profile.OperatorTokenEnv != "" {
+		resolved.OperatorToken = firstEnv(getenv, profile.OperatorTokenEnv)
+	}
+	if resolved.OperatorToken == "" {
+		resolved.OperatorToken = profile.OperatorToken
+	}
 
 	if value := firstEnv(getenv, "KOMISAR_URL"); value != "" {
 		resolved.URL = value
@@ -285,6 +297,9 @@ func Resolve(file *File, flags Flags, getenv func(string) string) (Resolved, err
 	}
 	if value := firstEnv(getenv, "KOMISAR_CLIENT_SECRET", "CLIENT_SECRET"); value != "" {
 		resolved.ClientSecret = value
+	}
+	if value := firstEnv(getenv, "KOMISAR_OPERATOR_TOKEN", "OPERATOR_TOKEN"); value != "" {
+		resolved.OperatorToken = value
 	}
 	if value := firstEnv(getenv, "KOMISAR_THEME"); value != "" {
 		resolved.Theme = value
@@ -305,6 +320,9 @@ func Resolve(file *File, flags Flags, getenv func(string) string) (Resolved, err
 	}
 	if flags.ClientSecret != "" {
 		resolved.ClientSecret = flags.ClientSecret
+	}
+	if flags.OperatorToken != "" {
+		resolved.OperatorToken = flags.OperatorToken
 	}
 	if flags.Theme != "" {
 		resolved.Theme = flags.Theme
@@ -364,6 +382,18 @@ func SecretSource(profile Profile) string {
 	return "missing"
 }
 
+// OperatorTokenSource describes where a profile obtains its operator token
+// without exposing the token value.
+func OperatorTokenSource(profile Profile) string {
+	if profile.OperatorTokenEnv != "" {
+		return "env:" + profile.OperatorTokenEnv
+	}
+	if profile.OperatorToken != "" {
+		return "stored:••••"
+	}
+	return "missing"
+}
+
 // Redacted returns a deep-enough copy suitable for printing or JSON output.
 func Redacted(file *File) File {
 	if file == nil {
@@ -380,6 +410,9 @@ func Redacted(file *File) File {
 		copyProfile.URL = DisplayURL(copyProfile.URL)
 		if copyProfile.ClientSecret != "" {
 			copyProfile.ClientSecret = "••••"
+		}
+		if copyProfile.OperatorToken != "" {
+			copyProfile.OperatorToken = "••••"
 		}
 		out.Profiles[name] = copyProfile
 	}

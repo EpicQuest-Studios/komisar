@@ -10,7 +10,7 @@ import {
 } from "@komisar/db";
 import { envSchema } from "@komisar/config";
 import { buildApp } from "../src/app.js";
-import { createTestHarness, jsonRequest, pkcePair, type TestHarness } from "./helpers.js";
+import { createTestHarness, jsonRequest, operatorAuth, pkcePair, type TestHarness } from "./helpers.js";
 
 const counters = vi.hoisted(() => new Map<string, number>());
 
@@ -223,19 +223,14 @@ async function addPasskey(
   return { ...body, credentialId: newCredentialId, verifier, state };
 }
 
-const basicAuth = (h: TestHarness) =>
-  `Basic ${Buffer.from(`${h.env.CLIENT_ID}:${h.env.CLIENT_SECRET}`).toString("base64")}`;
-
 async function mintInvite(
   h: TestHarness,
   input: { expiresInSeconds?: number; label?: string } = {},
 ) {
   const res = await jsonRequest(h.app, "/v1/invites", {
-    client_id: h.env.CLIENT_ID,
-    client_secret: h.env.CLIENT_SECRET,
     ...(input.expiresInSeconds ? { expires_in_seconds: input.expiresInSeconds } : {}),
     ...(input.label ? { label: input.label } : {}),
-  });
+  }, { headers: { authorization: operatorAuth(h) } });
   expect(res.status).toBe(201);
   return await res.json() as { inviteId: string; inviteToken: string; expiresAt: number };
 }
@@ -406,10 +401,11 @@ describe("single-tenant SQLite passkey authentication e2e", () => {
     expect(userBefore).toHaveLength(1);
     expect(await listCredentialsForUser(h.db, userBefore[0]!.id)).toHaveLength(1);
 
+    // RP client credentials no longer authorize operator erasure.
     const unauthorized = await jsonRequest(
       h.app,
       `/v1/users/${claims.sub}`,
-      { client_id: h.env.CLIENT_ID, client_secret: "wrong-secret" },
+      { client_id: h.env.CLIENT_ID, client_secret: h.env.CLIENT_SECRET },
       { method: "DELETE" },
     );
     expect(unauthorized.status).toBe(401);
@@ -417,8 +413,8 @@ describe("single-tenant SQLite passkey authentication e2e", () => {
     const erased = await jsonRequest(
       h.app,
       `/v1/users/${claims.sub}`,
-      { client_id: h.env.CLIENT_ID, client_secret: h.env.CLIENT_SECRET },
-      { method: "DELETE" },
+      {},
+      { method: "DELETE", headers: { authorization: operatorAuth(h) } },
     );
     expect(erased.status).toBe(200);
     expect(await listUsers(h.db)).toHaveLength(0);
@@ -428,8 +424,8 @@ describe("single-tenant SQLite passkey authentication e2e", () => {
     const second = await jsonRequest(
       h.app,
       `/v1/users/${claims.sub}`,
-      { client_id: h.env.CLIENT_ID, client_secret: h.env.CLIENT_SECRET },
-      { method: "DELETE" },
+      {},
+      { method: "DELETE", headers: { authorization: operatorAuth(h) } },
     );
     expect(second.status).toBe(404);
   });
@@ -535,7 +531,7 @@ describe("single-tenant SQLite passkey authentication e2e", () => {
     expect(wrongSecret.status).toBe(401);
 
     const list = await h.app.request(`http://test.local/v1/users/${claims.sub}/credentials`, {
-      headers: { authorization: basicAuth(h) },
+      headers: { authorization: operatorAuth(h) },
     });
     expect(list.status).toBe(200);
     const listBody = await list.json() as {
@@ -557,13 +553,13 @@ describe("single-tenant SQLite passkey authentication e2e", () => {
 
     const missing = await h.app.request(
       `http://test.local/v1/users/${claims.sub}/credentials/no-such-credential`,
-      { method: "DELETE", headers: { authorization: basicAuth(h) } },
+      { method: "DELETE", headers: { authorization: operatorAuth(h) } },
     );
     expect(missing.status).toBe(404);
 
     const revoked = await h.app.request(
       `http://test.local/v1/users/${claims.sub}/credentials/${added.credentialId}`,
-      { method: "DELETE", headers: { authorization: basicAuth(h) } },
+      { method: "DELETE", headers: { authorization: operatorAuth(h) } },
     );
     expect(revoked.status).toBe(200);
     const revokedBody = await revoked.json() as { ok: boolean; remainingCredentials: number };
@@ -586,7 +582,7 @@ describe("single-tenant SQLite passkey authentication e2e", () => {
     // The last remaining credential is protected.
     const last = await h.app.request(
       `http://test.local/v1/users/${claims.sub}/credentials/${registration.credentialId}`,
-      { method: "DELETE", headers: { authorization: basicAuth(h) } },
+      { method: "DELETE", headers: { authorization: operatorAuth(h) } },
     );
     expect(last.status).toBe(409);
     expect(((await last.json()) as { error: { code: string } }).error.code).toBe("last_credential");
@@ -699,7 +695,7 @@ describe("single-tenant SQLite passkey authentication e2e", () => {
     expect(invite.expiresAt).toBeLessThanOrEqual(before + 3600 * 1000 + 1000);
 
     const list = await h.app.request("http://test.local/v1/invites", {
-      headers: { authorization: basicAuth(h) },
+      headers: { authorization: operatorAuth(h) },
     });
     expect(list.status).toBe(200);
     const listBody = await list.json() as {
@@ -734,7 +730,7 @@ describe("single-tenant SQLite passkey authentication e2e", () => {
     expect(row?.consumed_by_user_id).toBe(user!.id);
 
     const consumedList = await h.app.request("http://test.local/v1/invites", {
-      headers: { authorization: basicAuth(h) },
+      headers: { authorization: operatorAuth(h) },
     });
     const consumedBody = await consumedList.json() as {
       invites: { inviteId: string; status: string; consumedAt: number | null }[];
@@ -758,7 +754,7 @@ describe("single-tenant SQLite passkey authentication e2e", () => {
 
     const revokeConsumed = await h.app.request(`http://test.local/v1/invites/${invite.inviteId}`, {
       method: "DELETE",
-      headers: { authorization: basicAuth(h) },
+      headers: { authorization: operatorAuth(h) },
     });
     expect(revokeConsumed.status).toBe(409);
   });
@@ -771,7 +767,7 @@ describe("single-tenant SQLite passkey authentication e2e", () => {
 
     const revoke = await h.app.request(`http://test.local/v1/invites/${revoked.inviteId}`, {
       method: "DELETE",
-      headers: { authorization: basicAuth(h) },
+      headers: { authorization: operatorAuth(h) },
     });
     expect(revoke.status).toBe(200);
 
@@ -799,7 +795,7 @@ describe("single-tenant SQLite passkey authentication e2e", () => {
 
     const secondRevoke = await h.app.request(`http://test.local/v1/invites/${revoked.inviteId}`, {
       method: "DELETE",
-      headers: { authorization: basicAuth(h) },
+      headers: { authorization: operatorAuth(h) },
     });
     expect(secondRevoke.status).toBe(404);
   });

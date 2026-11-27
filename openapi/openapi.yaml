@@ -4,19 +4,26 @@ info:
   version: 0.1.0
   description: >
     Open-source out-of-the-box single-tenant passkey authentication service.
+    Komisar implements its own inline authorization-code/PKCE protocol that
+    emits OIDC-compatible ES256 id_tokens — it is not a general-purpose OIDC
+    Provider: there is deliberately no hosted /authorize endpoint, no
+    redirect-based ceremony, and no broker/OP session cookie, so drop-in
+    redirect-based OIDC relying-party clients are not supported.
     SQLite is the zero-config single-node default; PostgreSQL supports horizontally
     scaled multi-pod deployments. Browser WebAuthn ceremonies run inline on the
-    relying-party origin; there is intentionally no hosted /authorize redirect page
-    or broker cookie ceremony. Successful inline login, registration, recovery,
+    relying-party origin. Successful inline login, registration, recovery,
     credential-add, or enabled password/email authentication mints a one-time authorization
     code which the relying-party backend exchanges at /v1/token for a 120-second ES256
-    id_token verified against /.well-known/jwks.json. Existing users can enroll additional
+    id_token verified against /.well-known/jwks.json. The id_token is a short-lived
+    authentication assertion: Komisar holds no application sessions, so session
+    establishment and invalidation belong to the relying-party backend.
+    Existing users can enroll additional
     passkeys via the passkey-gated /v1/inline/credentials/add/* ceremony, and
     the RP backend can list and revoke credentials server-to-server. New-user
     registration can be open, invite-gated, or closed with REGISTRATION_MODE;
     single-use registration invites are minted, listed, and revoked through the
-    RP-authenticated /v1/invites surface. RP-authenticated RBAC endpoints manage
-    canonical roles, groups, direct assignments, and group-to-role inheritance;
+    operator-authenticated /v1/invites surface. Operator-authenticated RBAC endpoints
+    manage canonical roles, groups, direct assignments, and group-to-role inheritance;
     effective roles and group memberships are minted as non-empty id_token claims,
     and the HTTP-only komisarctl operator CLI consumes this same API surface.
     Optional Hashcash-style proof-of-work abuse protection (POW_ENABLED) can gate
@@ -31,6 +38,8 @@ servers:
 tags:
   - name: relying-party
     description: integration surface used by the single relying-party application
+  - name: operator
+    description: server-to-server operator management surface authenticated by OPERATOR_TOKEN
   - name: operations
     description: health, discovery, static integration assets, and metrics
 paths:
@@ -429,6 +438,7 @@ paths:
         Accepts application/json or application/x-www-form-urlencoded. Client
         authentication is required either in the body or with HTTP Basic auth.
         The authorization code is consumed atomically and cannot be replayed.
+      security: [{ basicAuth: [] }]
       requestBody:
         required: true
         content:
@@ -465,15 +475,15 @@ paths:
         '429': { $ref: '#/components/responses/RateLimited' }
   /v1/invites:
     post:
-      tags: [relying-party]
+      tags: [operator]
       summary: mint a single-use registration invite — server side only
       description: >
         Creates a registration invite for REGISTRATION_MODE=invite deployments.
         The raw pki_… inviteToken is returned exactly once in this response;
         the service stores only its SHA-256 hash. expires_in_seconds defaults
         to 604800 (seven days) and may be at most 31536000 (one year).
-        Authenticate with HTTP Basic or client credentials in the JSON body.
-      security: [{ basicAuth: [] }]
+        Authenticate with Authorization: Bearer <OPERATOR_TOKEN>.
+      security: [{ operatorBearerAuth: [] }]
       requestBody:
         required: false
         content:
@@ -486,10 +496,10 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/InviteCreateResponse' }
         '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/InvalidClient' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '429': { $ref: '#/components/responses/RateLimited' }
     get:
-      tags: [relying-party]
+      tags: [operator]
       summary: list registration invites with keyset pagination — server side only
       description: >
         Returns safe metadata for all invites using deterministic keyset
@@ -497,7 +507,7 @@ paths:
         tie-breaker. Raw invite tokens and token hashes are never exposed.
         Revoked invites are hard-deleted and therefore absent from the list.
         status filters the computed active/expired/consumed lifecycle state.
-      security: [{ basicAuth: [] }]
+      security: [{ operatorBearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/LimitQuery' }
         - { $ref: '#/components/parameters/CursorQuery' }
@@ -511,28 +521,19 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/InviteList' }
         '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/InvalidClient' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '429': { $ref: '#/components/responses/RateLimited' }
   /v1/invites/{inviteId}:
     delete:
-      tags: [relying-party]
+      tags: [operator]
       summary: revoke an unused registration invite — server side only
       description: >
         Hard-deletes an unconsumed invite. Any registration ceremony already
         initialized with the token will fail at verify time because the invite
         can no longer be consumed. Consumed invites cannot be revoked (409).
-      security: [{ basicAuth: [] }]
+      security: [{ operatorBearerAuth: [] }]
       parameters:
         - { name: inviteId, in: path, required: true, schema: { type: string, format: uuid } }
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                client_id: { type: string }
-                client_secret: { type: string }
       responses:
         '200':
           description: invite revoked
@@ -542,7 +543,7 @@ paths:
                 type: object
                 required: [ok]
                 properties: { ok: { type: boolean, enum: [true] } }
-        '401': { $ref: '#/components/responses/InvalidClient' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
           description: invite has already been consumed
@@ -550,15 +551,14 @@ paths:
         '429': { $ref: '#/components/responses/RateLimited' }
   /v1/roles:
     post:
-      tags: [relying-party]
+      tags: [operator]
       summary: create an RBAC role — server side only
       description: >
         Creates a canonical lowercase role slug such as admin, editor, or
         billing:read. Role names are opaque authorization identifiers, never
         secrets, and must match ^[a-z0-9][a-z0-9_.:-]{0,63}$. Duplicate names
-        return 409. Authenticate with HTTP Basic or client credentials in the
-        JSON body.
-      security: [{ basicAuth: [] }]
+        return 409. Authenticate with Authorization: Bearer <OPERATOR_TOKEN>.
+      security: [{ operatorBearerAuth: [] }]
       requestBody:
         required: true
         content:
@@ -571,13 +571,13 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/RoleDescriptor' }
         '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/InvalidClient' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '409':
           description: role already exists
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
         '429': { $ref: '#/components/responses/RateLimited' }
     get:
-      tags: [relying-party]
+      tags: [operator]
       summary: list RBAC roles with keyset pagination — server side only
       description: >
         Returns a deterministic keyset page ordered by the selected allowlisted
@@ -585,7 +585,7 @@ paths:
         substring filter over name and description. Supply the returned
         nextCursor unchanged with the same filters and ordering to fetch the
         next page; it is null when no further page exists.
-      security: [{ basicAuth: [] }]
+      security: [{ operatorBearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/LimitQuery' }
         - { $ref: '#/components/parameters/CursorQuery' }
@@ -599,43 +599,34 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/RoleList' }
         '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/InvalidClient' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '429': { $ref: '#/components/responses/RateLimited' }
   /v1/roles/{name}:
     delete:
-      tags: [relying-party]
+      tags: [operator]
       summary: delete an RBAC role — server side only
       description: >
         Deletes the role definition. Direct user assignments and group-role
         inheritance rows are removed by ON DELETE CASCADE on both SQLite and
         PostgreSQL.
-      security: [{ basicAuth: [] }]
+      security: [{ operatorBearerAuth: [] }]
       parameters:
         - { name: name, in: path, required: true, schema: { $ref: '#/components/schemas/RbacName' } }
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                client_id: { type: string }
-                client_secret: { type: string }
       responses:
         '200': { description: role deleted, content: { application/json: { schema: { $ref: '#/components/schemas/OkResponse' } } } }
         '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/InvalidClient' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/RateLimited' }
   /v1/groups:
     post:
-      tags: [relying-party]
+      tags: [operator]
       summary: create an RBAC group — server side only
       description: >
         Creates a canonical lowercase group slug representing a team or org
         unit. Groups can hold roles and users; users inherit every role held
         by every group they belong to.
-      security: [{ basicAuth: [] }]
+      security: [{ operatorBearerAuth: [] }]
       requestBody:
         required: true
         content:
@@ -648,19 +639,19 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/GroupDescriptor' }
         '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/InvalidClient' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '409':
           description: group already exists
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
         '429': { $ref: '#/components/responses/RateLimited' }
     get:
-      tags: [relying-party]
+      tags: [operator]
       summary: list RBAC groups with keyset pagination — server side only
       description: >
         Returns a deterministic keyset page ordered by the selected allowlisted
         sort column plus the immutable id tie-breaker. q is a case-insensitive
         substring filter over name and description.
-      security: [{ basicAuth: [] }]
+      security: [{ operatorBearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/LimitQuery' }
         - { $ref: '#/components/parameters/CursorQuery' }
@@ -674,38 +665,29 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/GroupList' }
         '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/InvalidClient' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '429': { $ref: '#/components/responses/RateLimited' }
   /v1/groups/{name}:
     delete:
-      tags: [relying-party]
+      tags: [operator]
       summary: delete an RBAC group — server side only
       description: >
         Deletes the group. User memberships and group-role inheritance rows
         are removed by ON DELETE CASCADE.
-      security: [{ basicAuth: [] }]
+      security: [{ operatorBearerAuth: [] }]
       parameters:
         - { name: name, in: path, required: true, schema: { $ref: '#/components/schemas/RbacName' } }
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                client_id: { type: string }
-                client_secret: { type: string }
       responses:
         '200': { description: group deleted, content: { application/json: { schema: { $ref: '#/components/schemas/OkResponse' } } } }
         '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/InvalidClient' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/RateLimited' }
   /v1/groups/{name}/roles:
     get:
-      tags: [relying-party]
+      tags: [operator]
       summary: list roles inherited by members of a group — server side only
-      security: [{ basicAuth: [] }]
+      security: [{ operatorBearerAuth: [] }]
       parameters:
         - { name: name, in: path, required: true, schema: { $ref: '#/components/schemas/RbacName' } }
       responses:
@@ -715,40 +697,40 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/GroupRoles' }
         '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/InvalidClient' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/RateLimited' }
   /v1/groups/{name}/roles/{role}:
     put:
-      tags: [relying-party]
+      tags: [operator]
       summary: assign a role to a group — server side only
       description: Idempotent upsert of the group-role inheritance edge.
-      security: [{ basicAuth: [] }]
+      security: [{ operatorBearerAuth: [] }]
       parameters:
         - { name: name, in: path, required: true, schema: { $ref: '#/components/schemas/RbacName' } }
         - { name: role, in: path, required: true, schema: { $ref: '#/components/schemas/RbacName' } }
       responses:
         '200': { description: role assigned to group, content: { application/json: { schema: { $ref: '#/components/schemas/OkResponse' } } } }
         '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/InvalidClient' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/RateLimited' }
     delete:
-      tags: [relying-party]
+      tags: [operator]
       summary: remove a role from a group — server side only
-      security: [{ basicAuth: [] }]
+      security: [{ operatorBearerAuth: [] }]
       parameters:
         - { name: name, in: path, required: true, schema: { $ref: '#/components/schemas/RbacName' } }
         - { name: role, in: path, required: true, schema: { $ref: '#/components/schemas/RbacName' } }
       responses:
         '200': { description: group-role assignment removed, content: { application/json: { schema: { $ref: '#/components/schemas/OkResponse' } } } }
         '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/InvalidClient' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/RateLimited' }
   /v1/users:
     get:
-      tags: [relying-party]
+      tags: [operator]
       summary: list users with keyset pagination — server side only
       description: >
         Returns safe RP-facing user descriptors. Internal database ids, stored
@@ -758,7 +740,7 @@ paths:
         status is an exact lifecycle-state filter. Nullable username/email
         sort values are ordered deterministically as an empty sort key before
         non-empty values on both SQLite and PostgreSQL.
-      security: [{ basicAuth: [] }]
+      security: [{ operatorBearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/LimitQuery' }
         - { $ref: '#/components/parameters/CursorQuery' }
@@ -773,17 +755,17 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/UserList' }
         '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/InvalidClient' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '429': { $ref: '#/components/responses/RateLimited' }
   /v1/audit:
     get:
-      tags: [relying-party]
+      tags: [operator]
       summary: list operational audit events with keyset pagination — server side only
       description: >
         Returns audit metadata ordered by the deterministic (created_at, id)
         keyset, newest first unless order=asc. action, actor, and target are
         exact filters; from and to are inclusive epoch-millisecond bounds.
-      security: [{ basicAuth: [] }]
+      security: [{ operatorBearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/LimitQuery' }
         - { $ref: '#/components/parameters/CursorQuery' }
@@ -800,34 +782,34 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/AuditList' }
         '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/InvalidClient' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '429': { $ref: '#/components/responses/RateLimited' }
   /v1/stats:
     get:
-      tags: [relying-party]
+      tags: [operator]
       summary: database table-count summary — server side only
       description: >
         Returns the same database object counts exposed in Prometheus form at
         /metrics, but as authenticated JSON for operators and komisarctl.
-      security: [{ basicAuth: [] }]
+      security: [{ operatorBearerAuth: [] }]
       responses:
         '200':
           description: table-count summary
           content:
             application/json:
               schema: { $ref: '#/components/schemas/StatsResponse' }
-        '401': { $ref: '#/components/responses/InvalidClient' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '429': { $ref: '#/components/responses/RateLimited' }
   /v1/users/resolve:
     get:
-      tags: [relying-party]
+      tags: [operator]
       summary: resolve a user identifier to safe RP-facing metadata — server side only
       description: >
         Resolves a pairwise sub, canonical username, or verified email address.
         Unverified email is never accepted as an identity-linking key and returns
         403 email_not_verified. The response intentionally omits internal database
         IDs and credential material.
-      security: [{ basicAuth: [] }]
+      security: [{ operatorBearerAuth: [] }]
       parameters:
         - { name: identifier, in: query, required: true, schema: { type: string, minLength: 1, maxLength: 320 } }
       responses:
@@ -837,7 +819,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/UserResolve' }
         '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/InvalidClient' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '403':
           description: email exists but is not verified
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
@@ -845,13 +827,13 @@ paths:
         '429': { $ref: '#/components/responses/RateLimited' }
   /v1/users/{sub}/roles:
     get:
-      tags: [relying-party]
+      tags: [operator]
       summary: list direct and effective roles for a user — server side only
       description: >
         directRoles contains only user-role assignments. roles is the sorted,
         deduplicated union of direct roles and roles inherited through group
         membership.
-      security: [{ basicAuth: [] }]
+      security: [{ operatorBearerAuth: [] }]
       parameters:
         - { name: sub, in: path, required: true, schema: { type: string } }
       responses:
@@ -860,42 +842,42 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/UserRoles' }
-        '401': { $ref: '#/components/responses/InvalidClient' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/RateLimited' }
   /v1/users/{sub}/roles/{name}:
     put:
-      tags: [relying-party]
+      tags: [operator]
       summary: assign a direct role to a user — server side only
       description: Idempotent upsert of the user-role assignment edge.
-      security: [{ basicAuth: [] }]
+      security: [{ operatorBearerAuth: [] }]
       parameters:
         - { name: sub, in: path, required: true, schema: { type: string } }
         - { name: name, in: path, required: true, schema: { $ref: '#/components/schemas/RbacName' } }
       responses:
         '200': { description: role assigned, content: { application/json: { schema: { $ref: '#/components/schemas/OkResponse' } } } }
         '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/InvalidClient' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/RateLimited' }
     delete:
-      tags: [relying-party]
+      tags: [operator]
       summary: revoke a direct role from a user — server side only
-      security: [{ basicAuth: [] }]
+      security: [{ operatorBearerAuth: [] }]
       parameters:
         - { name: sub, in: path, required: true, schema: { type: string } }
         - { name: name, in: path, required: true, schema: { $ref: '#/components/schemas/RbacName' } }
       responses:
         '200': { description: role revoked, content: { application/json: { schema: { $ref: '#/components/schemas/OkResponse' } } } }
         '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/InvalidClient' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/RateLimited' }
   /v1/users/{sub}/groups:
     get:
-      tags: [relying-party]
+      tags: [operator]
       summary: list a user's direct group memberships — server side only
-      security: [{ basicAuth: [] }]
+      security: [{ operatorBearerAuth: [] }]
       parameters:
         - { name: sub, in: path, required: true, schema: { type: string } }
       responses:
@@ -904,52 +886,44 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/UserGroups' }
-        '401': { $ref: '#/components/responses/InvalidClient' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/RateLimited' }
   /v1/users/{sub}/groups/{name}:
     put:
-      tags: [relying-party]
+      tags: [operator]
       summary: add a user to a group — server side only
       description: Idempotent upsert of the user-group membership edge.
-      security: [{ basicAuth: [] }]
+      security: [{ operatorBearerAuth: [] }]
       parameters:
         - { name: sub, in: path, required: true, schema: { type: string } }
         - { name: name, in: path, required: true, schema: { $ref: '#/components/schemas/RbacName' } }
       responses:
         '200': { description: user added to group, content: { application/json: { schema: { $ref: '#/components/schemas/OkResponse' } } } }
         '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/InvalidClient' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/RateLimited' }
     delete:
-      tags: [relying-party]
+      tags: [operator]
       summary: remove a user from a group — server side only
-      security: [{ basicAuth: [] }]
+      security: [{ operatorBearerAuth: [] }]
       parameters:
         - { name: sub, in: path, required: true, schema: { type: string } }
         - { name: name, in: path, required: true, schema: { $ref: '#/components/schemas/RbacName' } }
       responses:
         '200': { description: user removed from group, content: { application/json: { schema: { $ref: '#/components/schemas/OkResponse' } } } }
         '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/InvalidClient' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/RateLimited' }
   /v1/users/{sub}:
     delete:
-      tags: [relying-party]
+      tags: [operator]
       summary: erase a user by pairwise sub — GDPR Art. 17 — server side only
+      security: [{ operatorBearerAuth: [] }]
       parameters:
         - { name: sub, in: path, required: true, schema: { type: string } }
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                client_id: { type: string }
-                client_secret: { type: string }
       responses:
         '200':
           description: user, credentials, recovery codes, and email verification rows erased
@@ -959,18 +933,18 @@ paths:
                 type: object
                 required: [ok]
                 properties: { ok: { type: boolean, enum: [true] } }
-        '401': { $ref: '#/components/responses/InvalidClient' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
   /v1/users/{sub}/credentials:
     get:
-      tags: [relying-party]
+      tags: [operator]
       summary: list a user's passkey credentials — server side only
       description: >
         Returns safe per-credential metadata (id, device_name, transports,
         backup flags, created/last-used epoch-ms timestamps). Public key
-        material and counters are never exposed. Authenticate with HTTP Basic
-        (client_id:client_secret) or client credentials in an optional body.
-      security: [{ basicAuth: [] }]
+        material and counters are never exposed. Authenticate with
+        Authorization: Bearer <OPERATOR_TOKEN>.
+      security: [{ operatorBearerAuth: [] }]
       parameters:
         - { name: sub, in: path, required: true, schema: { type: string } }
       responses:
@@ -979,31 +953,22 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/CredentialList' }
-        '401': { $ref: '#/components/responses/InvalidClient' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/RateLimited' }
   /v1/users/{sub}/credentials/{credentialId}:
     delete:
-      tags: [relying-party]
+      tags: [operator]
       summary: revoke one passkey credential — server side only
       description: >
         Removes the passkey so it can no longer authenticate. When this is the
         final passkey, revocation is allowed only if the user still has a
         password credential; otherwise the endpoint returns 409 last_credential
         and full erasure remains DELETE /v1/users/{sub}.
-      security: [{ basicAuth: [] }]
+      security: [{ operatorBearerAuth: [] }]
       parameters:
         - { name: sub, in: path, required: true, schema: { type: string } }
         - { name: credentialId, in: path, required: true, schema: { type: string } }
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                client_id: { type: string }
-                client_secret: { type: string }
       responses:
         '200':
           description: credential revoked
@@ -1015,7 +980,7 @@ paths:
                 properties:
                   ok: { type: boolean, enum: [true] }
                   remainingCredentials: { type: integer, minimum: 1 }
-        '401': { $ref: '#/components/responses/InvalidClient' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/LastCredential' }
         '429': { $ref: '#/components/responses/RateLimited' }
@@ -1092,11 +1057,11 @@ paths:
     get:
       tags: [operations]
       summary: Prometheus text metrics
-      description: requires relying-party client credentials, same as /v1/stats
-      security: [{ basicAuth: [] }]
+      description: requires the operator bearer token, same as /v1/stats
+      security: [{ operatorBearerAuth: [] }]
       responses:
         '200': { description: Prometheus text format }
-        '401': { $ref: '#/components/responses/InvalidClient' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '429': { $ref: '#/components/responses/RateLimited' }
 components:
   parameters:
@@ -1300,8 +1265,6 @@ components:
       properties:
         expires_in_seconds: { type: integer, minimum: 1, maximum: 31536000, default: 604800 }
         label: { type: string, minLength: 1, maxLength: 128, description: operator-visible invite note }
-        client_id: { type: string, description: alternative to HTTP Basic authentication }
-        client_secret: { type: string, description: alternative to HTTP Basic authentication }
       additionalProperties: true
     InviteCreateResponse:
       type: object
@@ -1367,8 +1330,6 @@ components:
       properties:
         name: { $ref: '#/components/schemas/RbacName' }
         description: { type: string, minLength: 1, maxLength: 512 }
-        client_id: { type: string, description: alternative to HTTP Basic authentication }
-        client_secret: { type: string, format: password, description: alternative to HTTP Basic authentication }
       additionalProperties: true
     RoleList:
       type: object
@@ -1391,8 +1352,6 @@ components:
       properties:
         name: { $ref: '#/components/schemas/RbacName' }
         description: { type: string, minLength: 1, maxLength: 512 }
-        client_id: { type: string, description: alternative to HTTP Basic authentication }
-        client_secret: { type: string, format: password, description: alternative to HTTP Basic authentication }
       additionalProperties: true
     GroupList:
       type: object
@@ -1631,6 +1590,9 @@ components:
     InvalidClient:
       description: unknown client_id or wrong client_secret
       content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    Unauthorized:
+      description: missing or invalid operator bearer token
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
     InvalidGrant:
       description: code expired/consumed, redirect_uri mismatch, or wrong code_verifier
       content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
@@ -1653,7 +1615,11 @@ components:
     basicAuth:
       type: http
       scheme: basic
-      description: client_id:client_secret for server-to-server RP calls
+      description: CLIENT_ID:CLIENT_SECRET for POST /v1/token and RP-credentialed inline password/email flows
+    operatorBearerAuth:
+      type: http
+      scheme: bearer
+      description: OPERATOR_TOKEN bearer credential for the server-to-server operator management surface
     bearerIdToken:
       type: http
       scheme: bearer

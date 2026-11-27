@@ -3,7 +3,6 @@ package cli
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -19,8 +18,9 @@ import (
 )
 
 const (
-	testClientID = "default"
-	testSecret   = "test-secret"
+	testClientID      = "default"
+	testSecret        = "test-secret"
+	testOperatorToken = "test-operator-token"
 )
 
 type cliRecordedRequest struct {
@@ -82,7 +82,7 @@ func runTestCLI(t *testing.T, h *cliHarness, args []string, env map[string]strin
 	}
 	if h != nil {
 		rt.NewClient = func(resolved config.Resolved) (apiclient.OperatorAPI, error) {
-			return apiclient.New(resolved.URL, resolved.ClientID, resolved.ClientSecret)
+			return apiclient.New(resolved.URL, resolved.ClientID, resolved.ClientSecret, resolved.OperatorToken)
 		}
 	}
 	code := Run(context.Background(), args, rt)
@@ -90,7 +90,7 @@ func runTestCLI(t *testing.T, h *cliHarness, args []string, env map[string]strin
 }
 
 func baseArgs(h *cliHarness) []string {
-	return []string{"--url", h.server.URL, "--client-id", testClientID, "--client-secret", testSecret}
+	return []string{"--url", h.server.URL, "--client-id", testClientID, "--client-secret", testSecret, "--operator-token", testOperatorToken}
 }
 
 func TestRolesListJSONAndQuery(t *testing.T) {
@@ -174,6 +174,13 @@ func TestUsersCredentialPasswordAndEraseCommands(t *testing.T) {
 	seen := map[string]bool{}
 	for _, req := range h.requests {
 		seen[req.method+" "+req.path] = true
+		if req.path == "/v1/inline/password/set" {
+			if !strings.HasPrefix(req.auth, "Basic ") {
+				t.Errorf("inline endpoint auth = %q, want Basic RP credentials", req.auth)
+			}
+		} else if req.auth != "Bearer "+testOperatorToken {
+			t.Errorf("%s %s auth = %q, want operator bearer", req.method, req.path, req.auth)
+		}
 	}
 	for _, want := range []string{
 		"GET /v1/users/resolve",
@@ -289,9 +296,47 @@ func TestSystemDiscoveryJWKSStatsAndMetricsCommands(t *testing.T) {
 	if jwks.code != 0 || !strings.Contains(jwks.stdout, "kid") {
 		t.Fatalf("jwks output: code=%d stdout=%q stderr=%q", jwks.code, jwks.stdout, jwks.stderr)
 	}
-	metrics := runTestCLI(t, h, []string{"--url", h.server.URL, "metrics"}, nil, configPath)
+	metricsDenied := runTestCLI(t, h, []string{"--url", h.server.URL, "metrics"}, nil, configPath)
+	if metricsDenied.code != 2 || !strings.Contains(metricsDenied.stderr, "missing operator token") {
+		t.Fatalf("metrics without operator token: code=%d stderr=%q", metricsDenied.code, metricsDenied.stderr)
+	}
+	metrics := runTestCLI(t, h, []string{"--url", h.server.URL, "--operator-token", testOperatorToken, "metrics"}, nil, configPath)
 	if metrics.code != 0 || strings.TrimSpace(metrics.stdout) != "komisar_users 2" {
 		t.Fatalf("metrics output: code=%d stdout=%q stderr=%q", metrics.code, metrics.stdout, metrics.stderr)
+	}
+}
+
+func TestOperatorTokenGateAndInlineClientCredentials(t *testing.T) {
+	h := newCLIHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/inline/password/set" {
+			jsonResponse(t, w, 200, map[string]any{"ok": true, "sub": "sub-1", "username": "alice", "password_set": true})
+			return
+		}
+		jsonResponse(t, w, 200, map[string]any{"roles": []any{}, "nextCursor": nil})
+	})
+	configPath := filepath.Join(t.TempDir(), "config.json")
+
+	denied := runTestCLI(t, h, []string{"--url", h.server.URL, "--client-id", testClientID, "--client-secret", testSecret, "roles", "list"}, nil, configPath)
+	if denied.code != 2 || !strings.Contains(denied.stderr, "missing operator token") {
+		t.Fatalf("roles without operator token: code=%d stderr=%q", denied.code, denied.stderr)
+	}
+	if len(h.requests) != 0 {
+		t.Fatal("request was sent without an operator token")
+	}
+
+	// set-password is the RP-authenticated command and must not demand the
+	// operator token.
+	set := runTestCLI(t, h, []string{"--url", h.server.URL, "--client-id", testClientID, "--client-secret", testSecret, "users", "set-password", "alice", "--password", "pw"}, nil, configPath)
+	if set.code != 0 {
+		t.Fatalf("set-password without operator token: code=%d stderr=%q", set.code, set.stderr)
+	}
+	if got := h.requests[len(h.requests)-1].auth; !strings.HasPrefix(got, "Basic ") {
+		t.Fatalf("set-password auth = %q, want Basic RP credentials", got)
+	}
+
+	noClient := runTestCLI(t, h, []string{"--url", h.server.URL, "--operator-token", testOperatorToken, "users", "set-password", "alice", "--password", "pw"}, nil, configPath)
+	if noClient.code != 2 || !strings.Contains(noClient.stderr, "missing client credentials") {
+		t.Fatalf("set-password without client creds: code=%d stderr=%q", noClient.code, noClient.stderr)
 	}
 }
 
@@ -302,7 +347,7 @@ func TestConfigCommandsAndProfilePrecedence(t *testing.T) {
 		jsonResponse(t, w, 200, map[string]any{"roles": []map[string]any{}, "nextCursor": nil})
 	})
 
-	init := runTestCLI(t, nil, []string{"config", "init", "--url", h.server.URL, "--client-id", "default", "--client-secret-env", "PROFILE_SECRET"}, rtEnv, configPath)
+	init := runTestCLI(t, nil, []string{"config", "init", "--url", h.server.URL, "--client-id", "default", "--client-secret-env", "PROFILE_SECRET", "--operator-token-env", "PROFILE_TOKEN"}, rtEnv, configPath)
 	if init.code != 0 {
 		t.Fatalf("config init: code=%d stderr=%q", init.code, init.stderr)
 	}
@@ -317,12 +362,12 @@ func TestConfigCommandsAndProfilePrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read config: %v", err)
 	}
-	if !strings.Contains(string(data), "PROFILE_SECRET") {
-		t.Fatalf("config missing secret env indirection: %s", data)
+	if !strings.Contains(string(data), "PROFILE_SECRET") || !strings.Contains(string(data), "PROFILE_TOKEN") {
+		t.Fatalf("config missing secret/token env indirections: %s", data)
 	}
 
 	list := runTestCLI(t, nil, []string{"config", "list"}, rtEnv, configPath)
-	if list.code != 0 || !strings.Contains(list.stdout, "env:PROFILE_SECRET") {
+	if list.code != 0 || !strings.Contains(list.stdout, "env:PROFILE_SECRET") || !strings.Contains(list.stdout, "env:PROFILE_TOKEN") {
 		t.Fatalf("config list: code=%d stdout=%q stderr=%q", list.code, list.stdout, list.stderr)
 	}
 	show := runTestCLI(t, nil, []string{"config", "show", "--json"}, rtEnv, configPath)
@@ -343,16 +388,13 @@ func TestConfigCommandsAndProfilePrecedence(t *testing.T) {
 	}
 
 	rtEnv["PROFILE_SECRET"] = testSecret
+	rtEnv["PROFILE_TOKEN"] = testOperatorToken
 	roles := runTestCLI(t, h, []string{"roles", "list"}, rtEnv, configPath)
 	if roles.code != 0 {
 		t.Fatalf("roles through profile: code=%d stderr=%q", roles.code, roles.stderr)
 	}
-	decoded, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(h.requests[len(h.requests)-1].auth, "Basic "))
-	if err != nil {
-		t.Fatalf("basic decode: %v", err)
-	}
-	if !strings.Contains(string(decoded), "default:") {
-		t.Fatalf("profile client id not used: %q", decoded)
+	if got := h.requests[len(h.requests)-1].auth; got != "Bearer "+testOperatorToken {
+		t.Fatalf("profile operator token not used: %q", got)
 	}
 	if got := h.requests[len(h.requests)-1].query.Get("limit"); got != "50" {
 		t.Fatalf("profile/default limit query = %q, want 50", got)
@@ -402,15 +444,16 @@ func TestNoArgsNonTTYPrintsHelpAndTUICommandLaunches(t *testing.T) {
 
 func TestAPIErrorIsRedactedInCLIOutput(t *testing.T) {
 	secret := "p%a ss:cret&=+"
+	token := "operator-t0k3n"
 	h := newCLIHarness(t, func(w http.ResponseWriter, r *http.Request) {
-		jsonResponse(t, w, 500, map[string]any{"error": map[string]string{"code": "echo", "message": "echo " + secret}})
+		jsonResponse(t, w, 500, map[string]any{"error": map[string]string{"code": "echo", "message": "echo " + secret + " " + token}})
 	})
-	result := runTestCLI(t, h, []string{"--url", h.server.URL, "--client-id", testClientID, "--client-secret", secret, "roles", "list"}, nil, filepath.Join(t.TempDir(), "config.json"))
+	result := runTestCLI(t, h, []string{"--url", h.server.URL, "--client-id", testClientID, "--client-secret", secret, "--operator-token", token, "roles", "list"}, nil, filepath.Join(t.TempDir(), "config.json"))
 	if result.code == 0 {
 		t.Fatal("expected failure")
 	}
-	if strings.Contains(result.stderr, secret) {
-		t.Fatalf("stderr leaks secret: %q", result.stderr)
+	if strings.Contains(result.stderr, secret) || strings.Contains(result.stderr, token) {
+		t.Fatalf("stderr leaks credentials: %q", result.stderr)
 	}
 	if !strings.Contains(result.stderr, "echo") {
 		t.Fatalf("stderr lost server code: %q", result.stderr)

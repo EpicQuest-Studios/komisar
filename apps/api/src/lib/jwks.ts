@@ -13,6 +13,7 @@ import {
   listPublicJwksKeyRows,
   pgAdvisoryXactLock,
   POSTGRES_ADVISORY_LOCKS,
+  updateJwksKeyPrivateJwk,
   withTx,
   type Db,
   type JwksKeyRow,
@@ -39,15 +40,49 @@ function parseKeyRow(row: JwksKeyRow, kekSecret: string): SigningKey {
   };
 }
 
+/** Decrypt a stored key row with the active KEK; when decryption fails and a
+ *  previous KEK is configured, decrypt with it and re-encrypt the row in-place
+ *  under the active KEK. Callers must run this inside withTx behind the
+ *  jwksBootstrap advisory lock so multi-pod rotations converge on one write. */
+async function parseRowRotatingKek(
+  db: Db,
+  row: JwksKeyRow,
+  kekSecret: string,
+  previousKekSecret?: string,
+): Promise<SigningKey> {
+  try {
+    return parseKeyRow(row, kekSecret);
+  } catch (error) {
+    if (!previousKekSecret) throw error;
+  }
+  const key = parseKeyRow(row, previousKekSecret);
+  await updateJwksKeyPrivateJwk(
+    db,
+    row.id,
+    JSON.stringify(encryptPrivateJwk(key.privateJwk, kekSecret)),
+  );
+  return key;
+}
+
 /** Ensure the deployment has exactly one converged active ES256 signing key.
  *  On PostgreSQL the select/generate/insert critical section is serialized by
  *  a transaction-scoped advisory lock, so simultaneous pod boots cannot insert
- *  competing active keys. Private keys are envelope-encrypted at rest. */
-export async function ensureSigningKey(db: Db, kekSecret: string): Promise<SigningKey> {
+ *  competing active keys. Private keys are envelope-encrypted at rest; setting
+ *  previousKekSecret to the retired KEK rotates existing rows to kekSecret. */
+export async function ensureSigningKey(
+  db: Db,
+  kekSecret: string,
+  previousKekSecret?: string,
+): Promise<SigningKey> {
   const outcome = await withTx(db, async (tx) => {
     await pgAdvisoryXactLock(tx, POSTGRES_ADVISORY_LOCKS.jwksBootstrap);
     const existing = await getActiveJwksKey(tx);
-    if (existing) return { key: parseKeyRow(existing, kekSecret), inserted: false };
+    if (existing) {
+      return {
+        key: await parseRowRotatingKek(tx, existing, kekSecret, previousKekSecret),
+        inserted: false,
+      };
+    }
 
     const kid = `komisar-${randomBytesBase64url(8)}`;
     const generated = await generateEs256Key(kid);
@@ -66,13 +101,29 @@ export async function ensureSigningKey(db: Db, kekSecret: string): Promise<Signi
   return outcome.key;
 }
 
-export async function loadSigningKey(db: Db, kekSecret: string): Promise<SigningKey | null> {
+export async function loadSigningKey(
+  db: Db,
+  kekSecret: string,
+  previousKekSecret?: string,
+): Promise<SigningKey | null> {
   const cached = signingCache.get(db);
   if (cached && Date.now() - cached.at < SIGNING_CACHE_TTL_MS) return cached.key;
   const row = await getActiveJwksKey(db);
   if (!row) return null;
-  const key = parseKeyRow(row, kekSecret);
-  signingCache.set(db, { key, at: Date.now() });
+  try {
+    const key = parseKeyRow(row, kekSecret);
+    signingCache.set(db, { key, at: Date.now() });
+    return key;
+  } catch (error) {
+    if (!previousKekSecret) throw error;
+  }
+  const key = await withTx(db, async (tx) => {
+    await pgAdvisoryXactLock(tx, POSTGRES_ADVISORY_LOCKS.jwksBootstrap);
+    const current = await getActiveJwksKey(tx);
+    if (!current) return null;
+    return parseRowRotatingKek(tx, current, kekSecret, previousKekSecret);
+  });
+  if (key) signingCache.set(db, { key, at: Date.now() });
   return key;
 }
 

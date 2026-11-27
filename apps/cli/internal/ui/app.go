@@ -350,7 +350,7 @@ func (m Model) switchProfileCmd(name string) tea.Cmd {
 			}
 		}
 		if api == nil {
-			api, err = client.New(resolved.URL, resolved.ClientID, resolved.ClientSecret)
+			api, err = client.New(resolved.URL, resolved.ClientID, resolved.ClientSecret, resolved.OperatorToken)
 			if err != nil {
 				return profileSwitchedMsg{name: name, err: err}
 			}

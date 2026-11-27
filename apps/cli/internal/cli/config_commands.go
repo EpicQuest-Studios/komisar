@@ -73,15 +73,20 @@ func runConfigCommand(_ context.Context, runtime *Runtime, parsed parsedArgs) er
 		if secretEnv == "" {
 			secretEnv = promptLine(runtime, reader, "Client secret environment variable", firstNonEmpty(existing.ClientSecretEnv, "KOMISAR_CLIENT_SECRET"))
 		}
+		tokenEnv := parsed.values["operator-token-env"]
+		if tokenEnv == "" {
+			tokenEnv = promptLine(runtime, reader, "Operator token environment variable", firstNonEmpty(existing.OperatorTokenEnv, "KOMISAR_OPERATOR_TOKEN"))
+		}
 		normalized, err := config.NormalizeURL(urlValue)
 		if err != nil {
 			return err
 		}
 		profile := config.Profile{
-			URL:             normalized,
-			ClientID:        clientID,
-			ClientSecretEnv: secretEnv,
-			Theme:           firstNonEmpty(parsed.values["theme"], existing.Theme),
+			URL:              normalized,
+			ClientID:         clientID,
+			ClientSecretEnv:  secretEnv,
+			OperatorTokenEnv: tokenEnv,
+			Theme:            firstNonEmpty(parsed.values["theme"], existing.Theme),
 		}
 		if parsed.values["client-secret"] != "" {
 			// Explicit opt-in for local development. The value is written to the
@@ -89,6 +94,11 @@ func runConfigCommand(_ context.Context, runtime *Runtime, parsed parsedArgs) er
 			profile.ClientSecret = parsed.values["client-secret"]
 		} else {
 			profile.ClientSecret = existing.ClientSecret
+		}
+		if parsed.values["operator-token"] != "" {
+			profile.OperatorToken = parsed.values["operator-token"]
+		} else {
+			profile.OperatorToken = existing.OperatorToken
 		}
 		if raw := parsed.values["default-limit"]; raw != "" {
 			limit, err := strconv.Atoi(raw)
@@ -121,25 +131,27 @@ func runConfigCommand(_ context.Context, runtime *Runtime, parsed parsedArgs) er
 		names := file.ProfileNames()
 		if jsonOutput {
 			type row struct {
-				Name         string `json:"name"`
-				Active       bool   `json:"active"`
-				URL          string `json:"url"`
-				ClientID     string `json:"clientId"`
-				ClientSecret string `json:"clientSecret"`
-				Theme        string `json:"theme,omitempty"`
-				DefaultLimit int    `json:"defaultLimit,omitempty"`
+				Name          string `json:"name"`
+				Active        bool   `json:"active"`
+				URL           string `json:"url"`
+				ClientID      string `json:"clientId"`
+				ClientSecret  string `json:"clientSecret"`
+				OperatorToken string `json:"operatorToken"`
+				Theme         string `json:"theme,omitempty"`
+				DefaultLimit  int    `json:"defaultLimit,omitempty"`
 			}
 			rows := make([]row, 0, len(names))
 			for _, name := range names {
 				profile := file.Profiles[name]
 				rows = append(rows, row{
-					Name:         name,
-					Active:       name == file.ActiveProfile,
-					URL:          profile.URL,
-					ClientID:     profile.ClientID,
-					ClientSecret: config.SecretSource(profile),
-					Theme:        profile.Theme,
-					DefaultLimit: profile.DefaultLimit,
+					Name:          name,
+					Active:        name == file.ActiveProfile,
+					URL:           profile.URL,
+					ClientID:      profile.ClientID,
+					ClientSecret:  config.SecretSource(profile),
+					OperatorToken: config.OperatorTokenSource(profile),
+					Theme:         profile.Theme,
+					DefaultLimit:  profile.DefaultLimit,
 				})
 			}
 			return writeJSON(stdout(runtime), map[string]any{"profiles": rows})
@@ -154,7 +166,7 @@ func runConfigCommand(_ context.Context, runtime *Runtime, parsed parsedArgs) er
 			if name == file.ActiveProfile {
 				marker = "*"
 			}
-			fmt.Fprintf(stdout(runtime), "%s %s\t%s\tclientId:%s\tsecret:%s\n", marker, name, profile.URL, profile.ClientID, config.SecretSource(profile))
+			fmt.Fprintf(stdout(runtime), "%s %s\t%s\tclientId:%s\tsecret:%s\ttoken:%s\n", marker, name, profile.URL, profile.ClientID, config.SecretSource(profile), config.OperatorTokenSource(profile))
 		}
 		return nil
 
@@ -193,7 +205,7 @@ func runConfigCommand(_ context.Context, runtime *Runtime, parsed parsedArgs) er
 		fmt.Fprintln(stdout(runtime), "profiles:")
 		for _, name := range names {
 			profile := file.Profiles[name]
-			fmt.Fprintf(stdout(runtime), "  %s: url=%s clientId=%s secret=%s\n", name, profile.URL, valueOrDash(profile.ClientID), config.SecretSource(profile))
+			fmt.Fprintf(stdout(runtime), "  %s: url=%s clientId=%s secret=%s token=%s\n", name, profile.URL, valueOrDash(profile.ClientID), config.SecretSource(profile), config.OperatorTokenSource(profile))
 		}
 		return nil
 
@@ -296,6 +308,12 @@ func setConfigValue(file *config.File, key, value string) error {
 	case "clientSecret", "client-secret":
 		profile.ClientSecret = value
 		profile.ClientSecretEnv = ""
+	case "operatorTokenEnv", "operator-token-env":
+		profile.OperatorTokenEnv = value
+		profile.OperatorToken = ""
+	case "operatorToken", "operator-token":
+		profile.OperatorToken = value
+		profile.OperatorTokenEnv = ""
 	case "theme":
 		if value != "dark" && value != "light" {
 			return fmt.Errorf("theme must be dark or light")

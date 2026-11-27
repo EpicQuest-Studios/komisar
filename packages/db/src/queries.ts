@@ -900,6 +900,14 @@ export async function insertJwksKey(
   );
 }
 
+export async function updateJwksKeyPrivateJwk(
+  db: Db,
+  id: string,
+  privateJwk: string,
+): Promise<void> {
+  await db.run(`UPDATE jwks_keys SET private_jwk = ? WHERE id = ?`, privateJwk, id);
+}
+
 export async function getActiveJwksKey(db: Db): Promise<JwksKeyRow | undefined> {
   return db.get<JwksKeyRow>(
     `SELECT id, kid, private_jwk, public_jwk, status, created_at

@@ -11,7 +11,7 @@ import {
 import type { AppDeps } from "../app.js";
 import { audit, reqMeta } from "../lib/audit.js";
 import { cursorQueryParam, limitQueryParam, orderQueryParam } from "../lib/list-query.js";
-import { authenticateRpClient } from "../lib/rp-auth.js";
+import { authenticateOperator } from "../lib/operator-auth.js";
 import { z } from "zod";
 
 const err = (code: string, message: string) => ({
@@ -60,11 +60,12 @@ export function inviteRoutes(deps: AppDeps) {
   const app = new Hono();
 
   app.post("/v1/invites", async (c) => {
-    const auth = await authenticateRpClient(c, deps);
-    if (!auth.authorized) {
-      return c.json(err("invalid_client", "unknown client credentials"), 401);
+    if (!authenticateOperator(c, deps).authorized) {
+      return c.json(err("unauthorized", "invalid operator token"), 401);
     }
-    const body = InviteCreateRequestSchema.parse(normalizeCreateBody(auth.body));
+    const body = InviteCreateRequestSchema.parse(
+      normalizeCreateBody((await c.req.json()) as Record<string, unknown>),
+    );
     const inviteId = uuidv7();
     const inviteToken = `pki_${randomBytesBase64url(32)}`;
     const expiresAt = Date.now() + (body.expires_in_seconds ?? DEFAULT_INVITE_TTL_SECONDS) * 1000;
@@ -79,7 +80,7 @@ export function inviteRoutes(deps: AppDeps) {
       deps.db,
       "registration_invite.created",
       `invite:${inviteId}`,
-      `rp:${deps.env.CLIENT_ID}`,
+      "operator",
       reqMeta(c, deps.env),
     );
 
@@ -87,8 +88,8 @@ export function inviteRoutes(deps: AppDeps) {
   });
 
   app.get("/v1/invites", async (c) => {
-    if (!(await authenticateRpClient(c, deps)).authorized) {
-      return c.json(err("invalid_client", "unknown client credentials"), 401);
+    if (!authenticateOperator(c, deps).authorized) {
+      return c.json(err("unauthorized", "invalid operator token"), 401);
     }
     const query = InviteListQuerySchema.parse({
       limit: c.req.query("limit"),
@@ -105,8 +106,8 @@ export function inviteRoutes(deps: AppDeps) {
   });
 
   app.delete("/v1/invites/:inviteId", async (c) => {
-    if (!(await authenticateRpClient(c, deps)).authorized) {
-      return c.json(err("invalid_client", "unknown client credentials"), 401);
+    if (!authenticateOperator(c, deps).authorized) {
+      return c.json(err("unauthorized", "invalid operator token"), 401);
     }
     const inviteId = c.req.param("inviteId");
     const existing = await getRegistrationInviteById(deps.db, inviteId);
@@ -127,7 +128,7 @@ export function inviteRoutes(deps: AppDeps) {
       deps.db,
       "registration_invite.revoked",
       `invite:${inviteId}`,
-      `rp:${deps.env.CLIENT_ID}`,
+      "operator",
       reqMeta(c, deps.env),
     );
     return c.json({ ok: true });

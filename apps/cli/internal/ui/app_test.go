@@ -6,9 +6,9 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/charmbracelet/x/ansi"
 	"github.com/EpicQuest-Studios/komisar/apps/cli/internal/client"
 	"github.com/EpicQuest-Studios/komisar/apps/cli/internal/config"
+	"github.com/charmbracelet/x/ansi"
 )
 
 func strptr(value string) *string { return &value }
@@ -176,16 +176,17 @@ func mkKey(s string) tea.KeyPressMsg {
 
 func newTestModel(api *fakeAPI) Model {
 	cfg := config.Resolved{
-		ProfileName:  "test",
-		URL:          "http://komisar.test",
-		ClientID:     "default",
-		ClientSecret: "super-secret-do-not-render",
-		Theme:        "dark",
-		DefaultLimit: 50,
+		ProfileName:   "test",
+		URL:           "http://komisar.test",
+		ClientID:      "default",
+		ClientSecret:  "super-secret-do-not-render",
+		OperatorToken: "super-token-do-not-render",
+		Theme:         "dark",
+		DefaultLimit:  50,
 	}
 	file := config.NewFile()
 	file.ActiveProfile = "test"
-	file.Profiles["test"] = config.Profile{URL: cfg.URL, ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret}
+	file.Profiles["test"] = config.Profile{URL: cfg.URL, ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret, OperatorToken: cfg.OperatorToken}
 	m := New(api, cfg, file, "/tmp/config.json", nil, func(string) string { return "" })
 	m.width = 100
 	m.height = 30
@@ -499,8 +500,8 @@ func TestRenderingNeverContainsClientSecret(t *testing.T) {
 	m, _ = update(t, m, pageLoadedMsg{view: viewUsers, users: api.users})
 	m, _ = update(t, m, mkKey("p"))
 	content := ansi.Strip(m.View().Content)
-	if strings.Contains(content, "super-secret-do-not-render") {
-		t.Fatal("TUI leaks client secret")
+	if strings.Contains(content, "super-secret-do-not-render") || strings.Contains(content, "super-token-do-not-render") {
+		t.Fatal("TUI leaks client secret or operator token")
 	}
 	if !strings.Contains(content, "Switch profile") || !strings.Contains(content, "test") {
 		t.Fatalf("profile modal missing expected content: %q", content)

@@ -58,12 +58,16 @@ type OperatorAPI interface {
 	ListAudit(ctx context.Context, opts AuditListOptions) (AuditList, error)
 }
 
-// Client is an HTTP OperatorAPI implementation.
+// Client is an HTTP OperatorAPI implementation. The management surface
+// authenticates with the operator bearer token; only the relying-party
+// on-behalf-of inline endpoints (/v1/inline/*) still authenticate with the
+// RP client_id/client_secret pair.
 type Client struct {
-	BaseURL      string
-	ClientID     string
-	ClientSecret string
-	HTTPClient   *http.Client
+	BaseURL       string
+	ClientID      string
+	ClientSecret  string
+	OperatorToken string
+	HTTPClient    *http.Client
 }
 
 // APIError is a sanitized server-side error. Message and Code are redacted
@@ -85,16 +89,19 @@ func (e *APIError) Error() string {
 
 // New constructs a client. baseURL must already be a valid absolute HTTP(S)
 // URL; NormalizeBaseURL is exported for callers that accept raw user input.
-func New(baseURL, clientID, clientSecret string) (*Client, error) {
+// operatorToken is sent as a Bearer credential on the operator endpoints while
+// clientID/clientSecret continue to authorize the RP inline endpoints.
+func New(baseURL, clientID, clientSecret, operatorToken string) (*Client, error) {
 	normalized, err := NormalizeBaseURL(baseURL)
 	if err != nil {
 		return nil, err
 	}
 	return &Client{
-		BaseURL:      normalized,
-		ClientID:     clientID,
-		ClientSecret: clientSecret,
-		HTTPClient:   &http.Client{Timeout: 15 * time.Second},
+		BaseURL:       normalized,
+		ClientID:      clientID,
+		ClientSecret:  clientSecret,
+		OperatorToken: operatorToken,
+		HTTPClient:    &http.Client{Timeout: 15 * time.Second},
 	}, nil
 }
 
@@ -148,7 +155,7 @@ func (c *Client) redact(text string, sensitive ...string) string {
 	if text == "" {
 		return text
 	}
-	secrets := []string{c.ClientSecret}
+	secrets := []string{c.ClientSecret, c.OperatorToken}
 	secrets = append(secrets, sensitive...)
 	out := text
 	for _, secret := range secrets {
@@ -197,8 +204,15 @@ func (c *Client) newRequest(ctx context.Context, method, path string, query url.
 	if body != nil {
 		req.Header.Set("content-type", "application/json")
 	}
-	if c.ClientID != "" && c.ClientSecret != "" {
-		req.Header.Set("authorization", basicAuthorization(c.ClientID, c.ClientSecret))
+	// RP on-behalf-of inline endpoints keep client_credentials authentication;
+	// every other route (including unauthenticated discovery endpoints) carries
+	// the operator bearer token when one is configured.
+	if strings.HasPrefix(path, "/v1/inline/") {
+		if c.ClientID != "" && c.ClientSecret != "" {
+			req.Header.Set("authorization", basicAuthorization(c.ClientID, c.ClientSecret))
+		}
+	} else if c.OperatorToken != "" {
+		req.Header.Set("authorization", "Bearer "+c.OperatorToken)
 	}
 	return req, nil
 }

@@ -29,7 +29,7 @@ type harness struct {
 	requests []recordedRequest
 }
 
-func newHarness(t *testing.T, handler func(w http.ResponseWriter, r *http.Request), clientID, secret string) *harness {
+func newHarness(t *testing.T, handler func(w http.ResponseWriter, r *http.Request), clientID, secret, operatorToken string) *harness {
 	t.Helper()
 	h := &harness{}
 	h.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -44,7 +44,7 @@ func newHarness(t *testing.T, handler func(w http.ResponseWriter, r *http.Reques
 		handler(w, r)
 	}))
 	t.Cleanup(h.server.Close)
-	c, err := New(h.server.URL, clientID, secret)
+	c, err := New(h.server.URL, clientID, secret, operatorToken)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -65,11 +65,12 @@ func TestBasicAuthorizationMatchesPercentEncodedCompatibilityConvention(t *testi
 	clientID := "id with:space"
 	secret := "p%a ss:cret&=+"
 	h := newHarness(t, func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(t, w, 200, map[string]any{"roles": []any{}, "nextCursor": nil})
-	}, clientID, secret)
-	_, err := h.client.ListRoles(context.Background(), PageOptions{})
+		writeJSON(t, w, 200, map[string]any{"ok": true, "sub": "sub-1", "username": nil, "password_set": true})
+	}, clientID, secret, "op-token")
+	// RP client credentials only remain on the /v1/inline/* surface.
+	_, err := h.client.SetPassword(context.Background(), PasswordSetRequest{Sub: "sub-1", Password: "pw"})
 	if err != nil {
-		t.Fatalf("ListRoles: %v", err)
+		t.Fatalf("SetPassword: %v", err)
 	}
 	auth := h.requests[0].authorization
 	if !strings.HasPrefix(auth, "Basic ") {
@@ -99,6 +100,32 @@ func TestBasicAuthorizationMatchesPercentEncodedCompatibilityConvention(t *testi
 	}
 }
 
+func TestOperatorEndpointsSendBearerTokenWhileInlineSendsBasic(t *testing.T) {
+	h := newHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/users":
+			writeJSON(t, w, 200, map[string]any{"users": []any{}, "nextCursor": nil})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/inline/password/set":
+			writeJSON(t, w, 200, map[string]any{"ok": true, "sub": "sub-1", "username": nil, "password_set": true})
+		default:
+			writeJSON(t, w, 404, map[string]any{"error": map[string]string{"code": "not_found", "message": "not found"}})
+		}
+	}, "id", "secret", "op-token")
+	ctx := context.Background()
+	if _, err := h.client.ListUsers(ctx, PageOptions{}); err != nil {
+		t.Fatalf("ListUsers: %v", err)
+	}
+	if _, err := h.client.SetPassword(ctx, PasswordSetRequest{Sub: "sub-1", Password: "pw"}); err != nil {
+		t.Fatalf("SetPassword: %v", err)
+	}
+	if got := h.requests[0].authorization; got != "Bearer op-token" {
+		t.Fatalf("operator endpoint auth = %q, want bearer token", got)
+	}
+	if got := h.requests[1].authorization; !strings.HasPrefix(got, "Basic ") {
+		t.Fatalf("inline endpoint auth = %q, want Basic", got)
+	}
+}
+
 func TestListUsersBuildsCompleteQueryAndParsesNullableMetadata(t *testing.T) {
 	h := newHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(t, w, 200, map[string]any{
@@ -108,7 +135,7 @@ func TestListUsersBuildsCompleteQueryAndParsesNullableMetadata(t *testing.T) {
 			}},
 			"nextCursor": "next",
 		})
-	}, "id", "secret")
+	}, "id", "secret", "op-token")
 	out, err := h.client.ListUsers(context.Background(), PageOptions{
 		Limit: 25, Cursor: "cursor-1", Sort: "username", Order: "desc", Status: "active", Q: "alice",
 	})
@@ -147,7 +174,7 @@ func TestUserCredentialAndPasswordEndpoints(t *testing.T) {
 		default:
 			writeJSON(t, w, 404, map[string]any{"error": map[string]string{"code": "not_found", "message": "not found"}})
 		}
-	}, "id", "secret")
+	}, "id", "secret", "op-token")
 	ctx := context.Background()
 	resolved, err := h.client.ResolveUser(ctx, "alice")
 	if err != nil || resolved.Sub != "sub-1" {
@@ -213,7 +240,7 @@ func TestRBACEndpointsCoverRolesGroupsAndAssignments(t *testing.T) {
 		default:
 			writeJSON(t, w, 200, map[string]any{"ok": true})
 		}
-	}, "id", "secret")
+	}, "id", "secret", "op-token")
 	ctx := context.Background()
 	if _, err := h.client.ListRoles(ctx, PageOptions{Q: "adm"}); err != nil {
 		t.Fatalf("ListRoles: %v", err)
@@ -313,7 +340,7 @@ func TestInvitesAuditSystemAndMetricsEndpoints(t *testing.T) {
 		default:
 			writeJSON(t, w, 404, map[string]any{"error": map[string]string{"code": "not_found", "message": "not found"}})
 		}
-	}, "id", "secret")
+	}, "id", "secret", "op-token")
 	ctx := context.Background()
 	if health, err := h.client.Health(ctx); err != nil || health.Status != "ok" {
 		t.Fatalf("Health: %+v %v", health, err)
@@ -362,18 +389,19 @@ func TestInvitesAuditSystemAndMetricsEndpoints(t *testing.T) {
 func TestAPIErrorsRedactClientAndUserPasswords(t *testing.T) {
 	secret := "p%a ss:cret&=+"
 	password := "user pass:word"
+	token := "operator-t0k3n"
 	basic := basicAuthorization("client", secret)
 	basicSecret := base64.StdEncoding.EncodeToString([]byte(secret))
 	h := newHarness(t, func(w http.ResponseWriter, r *http.Request) {
-		message := fmt.Sprintf("echo %s %s %s %s %s", secret, encodeURIComponent(secret), basicSecret, basic, password)
+		message := fmt.Sprintf("echo %s %s %s %s %s %s", secret, encodeURIComponent(secret), basicSecret, basic, password, token)
 		writeJSON(t, w, 500, map[string]any{"error": map[string]string{"code": "upstream_echo", "message": message}})
-	}, "client", secret)
+	}, "client", secret, token)
 	_, err := h.client.SetPassword(context.Background(), PasswordSetRequest{Sub: "sub", Password: password})
 	if err == nil {
 		t.Fatal("expected error")
 	}
 	text := err.Error()
-	for _, leaked := range []string{secret, encodeURIComponent(secret), basicSecret, basic, password} {
+	for _, leaked := range []string{secret, encodeURIComponent(secret), basicSecret, basic, password, token} {
 		if strings.Contains(text, leaked) {
 			t.Errorf("error leaks %q in %q", leaked, text)
 		}

@@ -20,14 +20,21 @@ export async function createTestHarness(
     ALLOWED_ORIGINS: "http://localhost:3000,http://localhost:4000,http://localhost:5173",
     CLIENT_ID: "default",
     CLIENT_SECRET: "dev-client-secret-change-me",
+    OPERATOR_TOKEN: "dev-operator-token-change-me!!",
     APP_SUB_PEPPER: "dev-only-change-me-32-bytes-minimum!!",
+    JWKS_ENCRYPTION_KEY: "dev-jwks-key-change-me-32-bytes-min!!",
     CLIENT_IP_HEADER: "x-real-ip",
     ...overrides,
   });
   const db = await createDb(env.DATABASE_URL);
-  await ensureSigningKey(db, env.APP_SUB_PEPPER);
+  await ensureSigningKey(db, env.JWKS_ENCRYPTION_KEY, env.JWKS_ENCRYPTION_KEY_PREVIOUS);
   const app = buildApp({ env, db }, { rateLimiter: false });
   return { app, db, env };
+}
+
+/** `Authorization: Bearer <OPERATOR_TOKEN>` header value for operator endpoints. */
+export function operatorAuth(h: TestHarness): string {
+  return `Bearer ${h.env.OPERATOR_TOKEN}`;
 }
 
 export function pkcePair() {

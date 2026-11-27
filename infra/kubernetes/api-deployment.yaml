@@ -70,11 +70,21 @@ spec:
                 secretKeyRef:
                   name: komisar-api
                   key: CLIENT_SECRET
+            - name: OPERATOR_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: komisar-api
+                  key: OPERATOR_TOKEN
             - name: APP_SUB_PEPPER
               valueFrom:
                 secretKeyRef:
                   name: komisar-api
                   key: APP_SUB_PEPPER
+            - name: JWKS_ENCRYPTION_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: komisar-api
+                  key: JWKS_ENCRYPTION_KEY
           startupProbe:
             httpGet:
               path: /healthz

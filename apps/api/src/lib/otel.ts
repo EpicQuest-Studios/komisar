@@ -48,12 +48,9 @@ export interface InitOtelMetricsOptions {
 
 /** Return true when OTLP metrics export should start from environment config. */
 export function isOtelMetricsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  if (env.OTEL_SDK_DISABLED?.trim().toLowerCase() === "true") return false;
   if (env.NODE_ENV === "test") return false;
-  const endpoint =
-    env.OTEL_EXPORTER_OTLP_METRICS_ENDPOINT?.trim() ||
-    env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim();
-  return Boolean(endpoint);
+  if (env.OTEL_SDK_DISABLED?.trim().toLowerCase() === "true") return false;
+  return env.KOMISAR_OTEL?.trim().toLowerCase() === "enabled";
 }
 
 function parseExportIntervalMs(env: NodeJS.ProcessEnv): number {

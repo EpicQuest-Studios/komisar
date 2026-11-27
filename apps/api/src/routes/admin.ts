@@ -9,7 +9,7 @@ import {
   type UserQueryRow,
 } from "@komisar/db";
 import type { AppDeps } from "../app.js";
-import { authenticateRpClient } from "../lib/rp-auth.js";
+import { authenticateOperator } from "../lib/operator-auth.js";
 import { cursorQueryParam, limitQueryParam, orderQueryParam } from "../lib/list-query.js";
 
 const err = (code: string, message: string) => ({
@@ -73,8 +73,8 @@ export function adminRoutes(deps: AppDeps) {
   const app = new Hono();
 
   app.get("/v1/users", async (c) => {
-    if (!(await authenticateRpClient(c, deps)).authorized) {
-      return c.json(err("invalid_client", "unknown client credentials"), 401);
+    if (!authenticateOperator(c, deps).authorized) {
+      return c.json(err("unauthorized", "invalid operator token"), 401);
     }
     const query = UsersQuerySchema.parse({
       limit: c.req.query("limit"),
@@ -92,8 +92,8 @@ export function adminRoutes(deps: AppDeps) {
   });
 
   app.get("/v1/audit", async (c) => {
-    if (!(await authenticateRpClient(c, deps)).authorized) {
-      return c.json(err("invalid_client", "unknown client credentials"), 401);
+    if (!authenticateOperator(c, deps).authorized) {
+      return c.json(err("unauthorized", "invalid operator token"), 401);
     }
     const query = AuditQuerySchema.parse({
       limit: c.req.query("limit"),
@@ -113,8 +113,8 @@ export function adminRoutes(deps: AppDeps) {
   });
 
   app.get("/v1/stats", async (c) => {
-    if (!(await authenticateRpClient(c, deps)).authorized) {
-      return c.json(err("invalid_client", "unknown client credentials"), 401);
+    if (!authenticateOperator(c, deps).authorized) {
+      return c.json(err("unauthorized", "invalid operator token"), 401);
     }
     return c.json({ counts: await tableCounts(deps.db) });
   });

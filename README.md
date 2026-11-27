@@ -9,10 +9,19 @@
 - **Scales with you.** One SQLite file for a single node, or stateless replicas on shared PostgreSQL 18 (`postgres://`, `DB_POOL_MAX`, advisory-lock JWKS/janitor coordination, shared rate-limit counters). Same API, same schema semantics, both backends.
 - **Apache-2.0.** No usage limits, no hosted control plane, no proprietary tiers.
 
-Komisar is a **headless backend authentication service** for one relying-party client (`CLIENT_ID`/`CLIENT_SECRET`) per deployment: passkeys and zero-PII accounts work out of the box, while `PASSWORD_AUTH_ENABLED` and `EMAIL_AUTH_ENABLED` opt into full username, email, password, and passwordless email OTP workflows alongside passkeys.
+Komisar is a **headless backend authentication service** for one relying-party client (`CLIENT_ID`/`CLIENT_SECRET`) and one operator credential (`OPERATOR_TOKEN`) per deployment: passkeys and zero-PII accounts work out of the box, while `PASSWORD_AUTH_ENABLED` and `EMAIL_AUTH_ENABLED` opt into full username, email, password, and passwordless email OTP workflows alongside passkeys.
+
+## Protocol positioning
+
+Komisar implements **its own inline authorization-code/PKCE protocol**, not a general-purpose OpenID Connect Provider. Browser ceremonies run on your origin through `/v1/inline/*` and the `<komisar-login>` element; your backend exchanges the resulting one-time code at `POST /v1/token` for a **120-second ES256 `id_token`**. There is deliberately no hosted `/authorize` page, no redirect-based ceremony, no broker/OP session cookie, and one relying-party client per deployment — so **drop-in redirect-based OIDC relying-party clients are not supported**: there is no `authorization_endpoint` to send the browser to.
+
+The emitted artifacts are OIDC-*compatible*: `iss`/`aud`/pairwise `sub`/`exp`/`jti`/`auth_time`/`nonce`/`acr`/`amr` claims verifiable against `/.well-known/jwks.json` with any standard JWT library. `/.well-known/openid-configuration` exists purely for **metadata and JWKS discovery** — it advertises the issuer, token endpoint, JWKS URI, and `inline_*` extension endpoints while intentionally omitting `authorization_endpoint`. Treat it as a machine-readable endpoint map, not an OIDC OP conformance claim.
+
+After token verification your backend owns the session entirely: Komisar stores no application sessions, so revoking a passkey or erasing a user cannot reach into your session store. See [docs/architecture-and-sessions.md](docs/architecture-and-sessions.md) for the five-step ownership boundary and recommended session-invalidation patterns (short-lived sessions, operator re-checks, `auth_time`/`jti`/`acr` claims checks, `/v1/audit` polling), [docs/account-management.md](docs/account-management.md) for account lifecycle operations, and [examples/backends/README.md](examples/backends/README.md) for a reference backend integration.
 
 ## Contents
 
+- [Protocol positioning](#protocol-positioning)
 - [Five-minute Docker Compose quickstart](#five-minute-docker-compose-quickstart-sqlite-single-node)
 - [Multi-pod PostgreSQL example](#multi-pod-postgresql-example)
 - [Kubernetes example](#kubernetes-example)
@@ -23,6 +32,7 @@ Komisar is a **headless backend authentication service** for one relying-party c
 - [Registration modes and invites](#registration-modes-and-invites)
 - [RBAC roles, groups, and `komisarctl`](#rbac-roles-groups-and-komisarctl)
 - [Credential lifecycle](#credential-lifecycle)
+- [Account & credential management](docs/account-management.md)
 - [Configuration](#configuration)
 - [HTTP surface](#http-surface)
 - [Email delivery and verification](#email-delivery-and-verification)
@@ -181,7 +191,9 @@ Verify the token with `/.well-known/jwks.json`, issuer `API_ORIGIN`, audience `C
 
 Optional transaction/delegation claims: pass `action_context` at ceremony init and its base64url SHA-256 comes back as `ctx_hash` (bind a payment/action payload to the assertion); pass `actor` and it is minted as `act.sub` (RFC 8693-style delegation).
 
-`POST /v1/token` accepts JSON or form encoding, with the secret in the body or HTTP Basic auth. `DELETE /v1/users/:sub` performs authenticated relying-party-driven GDPR erasure.
+`POST /v1/token` accepts JSON or form encoding, with the secret in the body or HTTP Basic auth. `DELETE /v1/users/:sub` performs operator-authenticated (`Authorization: Bearer $OPERATOR_TOKEN`) GDPR erasure.
+
+The `id_token` is a 120-second authentication assertion, not a session token — what your backend builds on top of it is entirely yours. [docs/architecture-and-sessions.md](docs/architecture-and-sessions.md) covers the ownership boundary and how to handle session invalidation when credentials are revoked or users are erased.
 
 ## Optional username, email, password, and email OTP accounts
 
@@ -213,22 +225,22 @@ All sign-in methods resolve to the same pairwise `sub`; token `acr`/`amr` still 
 
 `REGISTRATION_MODE` defaults to `open`, preserving the zero-configuration behavior. `closed` rejects new-user registration with `403 registration_closed` but does not gate sign-in, recovery, or adding another passkey to an existing account. `invite` requires a single-use `pki_…` token at `/v1/inline/register/options`; missing tokens return `403 invite_required`, while invalid, expired, revoked, or already-used tokens return `403 invalid_invite`.
 
-Invite administration uses the same RP `CLIENT_ID`/`CLIENT_SECRET` authentication as the other server-to-server endpoints:
+Invite administration is part of the operator surface and uses the dedicated `OPERATOR_TOKEN` bearer credential — the RP `CLIENT_ID`/`CLIENT_SECRET` pair only authorizes `POST /v1/token` and the `/v1/inline/*` on-behalf-of endpoints:
 
 ```bash
 # Mint an invite (raw token returned once; only its SHA-256 hash is stored)
-curl -u "default:$CLIENT_SECRET" \
+curl -H "Authorization: Bearer $OPERATOR_TOKEN" \
   -H "content-type: application/json" \
   -d '{"label":"launch cohort","expires_in_seconds":86400}' \
   http://localhost:3000/v1/invites
 # → { "inviteId": "…", "inviteToken": "pki_…", "expiresAt": … }
 
 # List safe metadata (never raw tokens or hashes); optional limit/cursor/sort/order/status
-curl -u "default:$CLIENT_SECRET" \
+curl -H "Authorization: Bearer $OPERATOR_TOKEN" \
   "http://localhost:3000/v1/invites?limit=50&status=active&sort=expires_at&order=asc"
 
 # Revoke an unused invite
-curl -u "default:$CLIENT_SECRET" -X DELETE \
+curl -H "Authorization: Bearer $OPERATOR_TOKEN" -X DELETE \
   http://localhost:3000/v1/invites/INVITE_ID
 ```
 
@@ -238,7 +250,7 @@ The invite is not consumed at options time. It is consumed atomically in the sam
 
 Roles represent capabilities (`admin`, `billing:read`); groups represent teams or organizational units (`engineering`, `finance`). Users can have direct roles and direct group memberships, and groups can hold roles. A user's effective roles are the sorted, deduplicated union of direct roles and roles inherited through every group membership. Role and group names are canonical lowercase slugs matching `^[a-z0-9][a-z0-9_.:-]{0,63}$`.
 
-All RBAC endpoints use the same RP `CLIENT_ID`/`CLIENT_SECRET` authentication as invites and credential management. `GET /v1/users/resolve?identifier=…` resolves a pairwise sub, username, or **verified** email to `{ sub, username, email, emailVerified }`; unverified email is never accepted for identity linking. Mutations are audited, assignments are idempotent, and deleting users, roles, or groups cascades the corresponding assignment rows.
+All RBAC and operator endpoints (`/v1/users`, `/v1/roles`, `/v1/groups`, `/v1/invites`, `/v1/audit`, `/v1/stats`, `/metrics`) require `Authorization: Bearer $OPERATOR_TOKEN`; the RP client credentials do not authorize them. `GET /v1/users/resolve?identifier=…` resolves a pairwise sub, username, or **verified** email to `{ sub, username, email, emailVerified }`; unverified email is never accepted for identity linking. Mutations are audited with actor `operator`, assignments are idempotent, and deleting users, roles, or groups cascades the corresponding assignment rows.
 
 Management inventory endpoints use deterministic keyset pagination rather than offsets. Pass `limit` (1-500, default 100) and the returned `nextCursor` unchanged with the same filters to walk pages without gaps or duplicates. Sorting is allowlisted per resource (`created_at`/`username`/`email` for users, `name`/`created_at` for roles and groups, `created_at`/`expires_at` for invites), with an immutable id tie-breaker on both SQLite and PostgreSQL. `GET /v1/users` returns safe pairwise descriptors with `hasPassword` and `passkeyCount` but never internal ids or password hashes; `GET /v1/audit` filters operational events by exact `action`/`actor`/`target` and inclusive epoch-ms `from`/`to`; `GET /v1/stats` returns JSON table counts. Invalid sort values, query parameters, and cursors return 400.
 
@@ -259,11 +271,12 @@ Shared keys: `1`-`6`/`tab` switch views, `j`/`k` or arrows move, `n`/`b` walk ke
 
 ### Profiles and configuration
 
-Profiles live at `$XDG_CONFIG_HOME/komisarctl/config.json` (fallback `~/.config/komisarctl/config.json`) and are written atomically with `0600` permissions. A profile contains `url`, `clientId`, normally `clientSecretEnv` rather than plaintext secret material, optional explicit local-development `clientSecret`, `theme`, and `defaultLimit`:
+Profiles live at `$XDG_CONFIG_HOME/komisarctl/config.json` (fallback `~/.config/komisarctl/config.json`) and are written atomically with `0600` permissions. A profile contains `url`, `clientId`, normally `clientSecretEnv` rather than plaintext secret material, optional explicit local-development `clientSecret`, the same `operatorTokenEnv`/`operatorToken` pair for the operator bearer token, `theme`, and `defaultLimit`:
 
 ```bash
-komisarctl config init --name local --url http://localhost:3000 --client-id default --client-secret-env KOMISAR_CLIENT_SECRET
+komisarctl config init --name local --url http://localhost:3000 --client-id default --client-secret-env KOMISAR_CLIENT_SECRET --operator-token-env KOMISAR_OPERATOR_TOKEN
 export KOMISAR_CLIENT_SECRET="$CLIENT_SECRET"
+export KOMISAR_OPERATOR_TOKEN="$OPERATOR_TOKEN"
 
 komisarctl config list
 komisarctl config show
@@ -271,7 +284,7 @@ komisarctl config use local
 komisarctl config set profile.local.defaultLimit 100
 ```
 
-Effective configuration precedence is **CLI flags** (`--profile`, `--url`, `--client-id`, `--client-secret`) > **environment** (`KOMISAR_*`, plus generic `CLIENT_ID`/`CLIENT_SECRET` fallbacks) > **active profile** > **defaults** (`http://localhost:3000`, dark theme, limit 50). Secrets are transported as HTTP Basic credentials and are never printed in CLI output, TUI screens, or error messages; config display shows only `env:NAME` or `stored:••••`.
+Effective configuration precedence is **CLI flags** (`--profile`, `--url`, `--client-id`, `--client-secret`, `--operator-token`) > **environment** (`KOMISAR_*`, plus generic `CLIENT_ID`/`CLIENT_SECRET`/`OPERATOR_TOKEN` fallbacks) > **active profile** > **defaults** (`http://localhost:3000`, dark theme, limit 50). The operator token is sent as `Authorization: Bearer` on every management endpoint while the RP client credentials stay on the `/v1/inline/*` surface (`users set-password`); secrets are never printed in CLI output, TUI screens, or error messages, and config display shows only `env:NAME` or `stored:••••`.
 
 ### CLI commands for automation
 
@@ -315,7 +328,7 @@ komisarctl groups delete engineering
 komisarctl invites create --label "launch cohort" --expires-in 86400
 komisarctl invites list --status active --order asc
 komisarctl invites revoke INVITE_ID
-komisarctl audit list --action role.created --actor rp:default --target role:admin --from 1700000000000 --to 1700001000000 --order desc
+komisarctl audit list --action role.created --actor operator --target role:admin --from 1700000000000 --to 1700001000000 --order desc
 ```
 
 User arguments may be a pairwise sub, username, or verified email. The Go client covers the complete operator/RP-management surface: health, readiness, OIDC discovery, public JWKS, Prometheus metrics, stats, paginated users, user resolution, credential list/revoke, RP-authenticated password set, GDPR erasure, all role/group/user assignment endpoints, invites, and audit search.
@@ -324,16 +337,17 @@ User arguments may be a pairwise sub, username, or verified email. The Go client
 
 **Recovery is destructive by default.** `/v1/inline/recover/verify` revokes every pre-existing credential when minting the replacement passkey and rotating the 10 recovery codes — a lost/stolen passkey cannot sign in after recovery. Pass `revoke_existing: false` at the options step to opt out (or prefer `addCredentialInline`, which never revokes and never touches recovery codes).
 
-Server-to-server credential management uses the same `CLIENT_ID`/`CLIENT_SECRET` pair (HTTP Basic or body credentials), like `DELETE /v1/users/:sub`:
+Server-to-server credential management is operator-authenticated (`Authorization: Bearer $OPERATOR_TOKEN`), like `DELETE /v1/users/:sub`:
 
 ```bash
 # List a user's passkeys (safe metadata only — never key material)
-curl -u "default:$CLIENT_SECRET" http://localhost:3000/v1/users/SUB/credentials
+curl -H "Authorization: Bearer $OPERATOR_TOKEN" \
+  http://localhost:3000/v1/users/SUB/credentials
 # → { "sub": "…", "credentials": [{ "credentialId", "deviceName", "transports",
 #      "aaguid", "backupEligible", "backupState", "createdAt", "lastUsedAt" }] }
 
 # Revoke one credential
-curl -u "default:$CLIENT_SECRET" -X DELETE \
+curl -H "Authorization: Bearer $OPERATOR_TOKEN" -X DELETE \
   http://localhost:3000/v1/users/SUB/credentials/CREDENTIAL_ID
 # → { "ok": true, "remainingCredentials": 1 }
 ```
@@ -366,15 +380,18 @@ See [.env.example](.env.example). Important values:
 | `POW_DIFFICULTY` | `18` | required leading zero bits in the solution hash, 8-28 (18 ≈ 260k hashes ≈ 0.3-2s client CPU) |
 | `POW_CHALLENGE_TTL_SECONDS` | `300` | single-use challenge lifetime, 60-3600 seconds |
 | `POW_PROTECT` | `login,register,recovery,password,email` | comma-separated flow groups requiring proof-of-work |
-| `CLIENT_ID` | `default` | single relying-party client id |
+| `CLIENT_ID` | `default` | single relying-party client id (only `/v1/token` and `/v1/inline/*` on-behalf-of endpoints) |
 | `CLIENT_SECRET` | `dev-client-secret-change-me` | single relying-party client secret; change before production |
-| `APP_SUB_PEPPER` | `dev-only-change-me-32-bytes-minimum!!` | pairwise-subject pepper and JWKS key-encryption secret |
+| `OPERATOR_TOKEN` | `dev-operator-token-change-me!!` | operator bearer token for the admin/management surface; change before production (24+ chars) |
+| `APP_SUB_PEPPER` | `dev-only-change-me-32-bytes-minimum!!` | pairwise-subject pepper; change before production |
+| `JWKS_ENCRYPTION_KEY` | `dev-jwks-key-change-me-32-bytes-min!!` | JWKS private-key encryption secret; change before production |
+| `JWKS_ENCRYPTION_KEY_PREVIOUS` | unset | retired JWKS encryption key accepted once to re-encrypt the stored key under `JWKS_ENCRYPTION_KEY` |
 | `EMAIL_PROVIDER` | `disabled` | `disabled`, `console`, or `webhook` |
 | `EMAIL_FROM` | unset | optional sender identity included in provider payloads |
 | `EMAIL_WEBHOOK_URL` | unset | required when `EMAIL_PROVIDER=webhook` |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error` |
 
-The JWKS ES256 keypair is generated automatically on first boot. The private JWK is envelope-encrypted at rest with a key derived from `APP_SUB_PEPPER`; public keys are served from `/.well-known/jwks.json`.
+The JWKS ES256 keypair is generated automatically on first boot. The private JWK is envelope-encrypted at rest with a key derived from `JWKS_ENCRYPTION_KEY`; public keys are served from `/.well-known/jwks.json`. To rotate the encryption key, set `JWKS_ENCRYPTION_KEY` to the new secret and `JWKS_ENCRYPTION_KEY_PREVIOUS` to the retired one — the stored key is re-encrypted on first use (serialized across pods by the bootstrap advisory lock), after which `JWKS_ENCRYPTION_KEY_PREVIOUS` can be removed.
 
 ## HTTP surface
 
@@ -427,9 +444,10 @@ Difficulty tuning: each additional bit doubles client cost. 16 bits is a light d
 
 ## Security notes
 
-- Change `CLIENT_SECRET` and `APP_SUB_PEPPER` before production. Startup validation rejects development defaults in production.
+- Change `CLIENT_SECRET`, `OPERATOR_TOKEN`, `APP_SUB_PEPPER`, and `JWKS_ENCRYPTION_KEY` before production. Startup validation rejects development defaults in production.
+- The RP `CLIENT_ID`/`CLIENT_SECRET` pair and `OPERATOR_TOKEN` are deliberately separate credentials: the RP pair authorizes `POST /v1/token` and the `/v1/inline/*` on-behalf-of endpoints, while the operator surface (`/v1/users`, `/v1/roles`, `/v1/groups`, `/v1/invites`, `/v1/audit`, `/v1/stats`, `/metrics`) only accepts `Authorization: Bearer $OPERATOR_TOKEN`.
 - `ALLOWED_ORIGINS` is exact-origin matching. Browser `Origin` must match the `redirect_uri` origin.
 - PKCE S256 is mandatory; authorization codes are single-use and expire quickly.
 - Inline ceremony completion requires the opaque `bindToken` returned by the options call.
-- Rotate `APP_SUB_PEPPER` only with a migration plan: it changes pairwise subjects and prevents decryption of existing private JWKS keys.
+- Rotate `APP_SUB_PEPPER` only with a migration plan: it changes pairwise subjects. Rotate `JWKS_ENCRYPTION_KEY` by setting `JWKS_ENCRYPTION_KEY_PREVIOUS` to the retired key; without it, existing private JWKS keys become undecryptable.
 - The service is single-tenant by design. Use one deployment per relying-party application: SQLite for a single pod, PostgreSQL when scaling horizontally across multiple pods.

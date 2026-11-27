@@ -73,6 +73,84 @@ describe("authentication foundation environment configuration", () => {
     expect(shortProdSecrets.success).toBe(false);
   });
 
+  it("rejects default and short OPERATOR_TOKEN in production", () => {
+    const prod = {
+      ...base,
+      NODE_ENV: "production",
+      CLIENT_SECRET: "production-client-secret",
+      APP_SUB_PEPPER: "production-pepper-production-pepper",
+      JWKS_ENCRYPTION_KEY: "production-jwks-key-with-length",
+      OPERATOR_TOKEN: "production-operator-token!!",
+    };
+    expect(envSchema.safeParse(prod).success).toBe(true);
+    const defaulted = envSchema.safeParse({ ...prod, OPERATOR_TOKEN: undefined });
+    expect(defaulted.success).toBe(false);
+    if (!defaulted.success) {
+      const paths = defaulted.error.issues.map((issue) => issue.path.join("."));
+      expect(paths).toContain("OPERATOR_TOKEN");
+    }
+    expect(
+      envSchema.safeParse({ ...prod, OPERATOR_TOKEN: "dev-operator-token-change-me!!" }).success,
+    ).toBe(false);
+    expect(
+      envSchema.safeParse({ ...prod, OPERATOR_TOKEN: "sixteen-chars-here" }).success,
+    ).toBe(false);
+    expect(
+      envSchema.parse({ ...base, OPERATOR_TOKEN: "sixteen-chars-here" }).OPERATOR_TOKEN,
+    ).toBe("sixteen-chars-here");
+    expect(envSchema.parse(base).OPERATOR_TOKEN).toBe("dev-operator-token-change-me!!");
+  });
+
+  it("rejects default and short JWKS_ENCRYPTION_KEY in production", () => {
+    const prod = {
+      ...base,
+      NODE_ENV: "production",
+      CLIENT_SECRET: "production-client-secret",
+      APP_SUB_PEPPER: "production-pepper-production-pepper",
+      OPERATOR_TOKEN: "production-operator-token!!",
+    };
+    // Omitting the key falls back to the development default, which production
+    // validation must reject like the other development secrets.
+    const defaulted = envSchema.safeParse(prod);
+    expect(defaulted.success).toBe(false);
+    if (!defaulted.success) {
+      const paths = defaulted.error.issues.map((issue) => issue.path.join("."));
+      expect(paths).toContain("JWKS_ENCRYPTION_KEY");
+    }
+    expect(
+      envSchema.safeParse({
+        ...prod,
+        JWKS_ENCRYPTION_KEY: "dev-jwks-key-change-me-32-bytes-min!!",
+      }).success,
+    ).toBe(false);
+    // Between the 16-character schema minimum and the 24-character production
+    // floor is rejected only in production.
+    expect(
+      envSchema.safeParse({ ...prod, JWKS_ENCRYPTION_KEY: "sixteen-chars-here" }).success,
+    ).toBe(false);
+    expect(
+      envSchema.parse({ ...base, JWKS_ENCRYPTION_KEY: "sixteen-chars-here" })
+        .JWKS_ENCRYPTION_KEY,
+    ).toBe("sixteen-chars-here");
+    expect(
+      envSchema.safeParse({
+        ...prod,
+        JWKS_ENCRYPTION_KEY: "production-jwks-key-with-length",
+        JWKS_ENCRYPTION_KEY_PREVIOUS: "old-production-jwks-key!!",
+      }).success,
+    ).toBe(true);
+  });
+
+  it("defaults JWKS_ENCRYPTION_KEY to the development value and PREVIOUS to unset", () => {
+    const env = envSchema.parse(base);
+    expect(env.JWKS_ENCRYPTION_KEY).toBe("dev-jwks-key-change-me-32-bytes-min!!");
+    expect(env.JWKS_ENCRYPTION_KEY_PREVIOUS).toBeUndefined();
+    expect(envSchema.safeParse({ ...base, JWKS_ENCRYPTION_KEY: "short" }).success).toBe(false);
+    expect(
+      envSchema.safeParse({ ...base, JWKS_ENCRYPTION_KEY_PREVIOUS: "short" }).success,
+    ).toBe(false);
+  });
+
   it("defaults proof-of-work protection to disabled with all flow groups configured", () => {
     const env = envSchema.parse(base);
     expect(env.POW_ENABLED).toBe(false);

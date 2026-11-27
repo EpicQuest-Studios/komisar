@@ -7,9 +7,9 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/charmbracelet/x/ansi"
 	"github.com/EpicQuest-Studios/komisar/apps/cli/internal/client"
 	"github.com/EpicQuest-Studios/komisar/apps/cli/internal/config"
+	"github.com/charmbracelet/x/ansi"
 )
 
 func (m Model) openCreateInput() (tea.Model, tea.Cmd) {

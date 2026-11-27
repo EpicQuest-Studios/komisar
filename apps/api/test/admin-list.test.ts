@@ -19,20 +19,16 @@ import {
   insertUser,
   upsertPasswordCredential,
 } from "@komisar/db";
-import { createTestHarness, type TestHarness } from "./helpers.js";
+import { createTestHarness, operatorAuth, type TestHarness } from "./helpers.js";
 
-function basicAuth(h: TestHarness): string {
-  return `Basic ${Buffer.from(`${h.env.CLIENT_ID}:${h.env.CLIENT_SECRET}`).toString("base64")}`;
-}
-
-function rpRequest(
+function operatorRequest(
   h: TestHarness,
   path: string,
   init: { method?: string; authorization?: string } = {},
 ) {
   return h.app.request(`http://test.local${path}`, {
     method: init.method ?? "GET",
-    headers: { authorization: init.authorization ?? basicAuth(h) },
+    headers: { authorization: init.authorization ?? operatorAuth(h) },
   });
 }
 
@@ -45,16 +41,18 @@ function withQuery(path: string, params: Record<string, string | number | undefi
   return query ? `${path}?${query}` : path;
 }
 
-describe("RP-authenticated management list, audit, and stats API", () => {
-  it("requires RP client authentication for users, audit, and stats without echoing secrets", async () => {
+describe("operator-authenticated management list, audit, and stats API", () => {
+  it("requires the operator bearer token for users, audit, and stats without echoing it", async () => {
     const h = await createTestHarness();
-    const wrongSecret = "wrong-management-secret";
-    const wrong = `Basic ${Buffer.from(`${h.env.CLIENT_ID}:${wrongSecret}`).toString("base64")}`;
+    const wrongToken = "wrong-management-token";
+    const rpBasic = `Basic ${Buffer.from(`${h.env.CLIENT_ID}:${h.env.CLIENT_SECRET}`).toString("base64")}`;
     for (const path of ["/v1/users", "/v1/audit", "/v1/stats"]) {
       expect((await h.app.request(`http://test.local${path}`)).status).toBe(401);
-      const res = await rpRequest(h, path, { authorization: wrong });
+      const res = await operatorRequest(h, path, { authorization: `Bearer ${wrongToken}` });
       expect(res.status).toBe(401);
-      expect(JSON.stringify(await res.json())).not.toContain(wrongSecret);
+      expect(JSON.stringify(await res.json())).not.toContain(wrongToken);
+      // The RP client credential pair no longer authorizes operator endpoints.
+      expect((await operatorRequest(h, path, { authorization: rpBasic })).status).toBe(401);
     }
   });
 
@@ -76,7 +74,7 @@ describe("RP-authenticated management list, audit, and stats API", () => {
       "/v1/audit?cursor=also-not-a-cursor!!!",
     ];
     for (const path of badRequests) {
-      const res = await rpRequest(h, path);
+      const res = await operatorRequest(h, path);
       expect(res.status, path).toBe(400);
       const body = await res.json() as { error?: { code?: string } };
       expect(body.error?.code).toBe("bad_request");
@@ -122,7 +120,7 @@ describe("RP-authenticated management list, audit, and stats API", () => {
     const pages = [];
     let cursor: string | undefined;
     do {
-      const res = await rpRequest(h, withQuery("/v1/users", {
+      const res = await operatorRequest(h, withQuery("/v1/users", {
         limit: 2,
         cursor,
         sort: "created_at",
@@ -155,7 +153,7 @@ describe("RP-authenticated management list, audit, and stats API", () => {
     }
     expect(JSON.stringify(users)).not.toContain("api-test-not-a-real-secret");
 
-    const filtered = await rpRequest(h, withQuery("/v1/users", {
+    const filtered = await operatorRequest(h, withQuery("/v1/users", {
       q: "EXAMPLE.COM",
       status: "active",
       sort: "email",
@@ -165,7 +163,7 @@ describe("RP-authenticated management list, audit, and stats API", () => {
     const filteredBody = UserListResponseSchema.parse(await filtered.json());
     expect(filteredBody.users.map((user) => user.username)).toEqual(["alpha", "bravo", null]);
 
-    const disabled = await rpRequest(h, "/v1/users?status=disabled");
+    const disabled = await operatorRequest(h, "/v1/users?status=disabled");
     expect(UserListResponseSchema.parse(await disabled.json()).users.map((user) => user.username)).toEqual(["charlie"]);
   });
 
@@ -175,14 +173,14 @@ describe("RP-authenticated management list, audit, and stats API", () => {
       await insertUser(h.db, { id: randomUUID(), username });
     }
     const first = UserListResponseSchema.parse(
-      await (await rpRequest(h, "/v1/users?limit=1&sort=username&order=asc")).json(),
+      await (await operatorRequest(h, "/v1/users?limit=1&sort=username&order=asc")).json(),
     );
     expect(first.nextCursor).toBeTruthy();
     for (const path of [
       withQuery("/v1/users", { cursor: first.nextCursor ?? undefined, sort: "created_at" }),
       withQuery("/v1/users", { cursor: first.nextCursor ?? undefined, sort: "username", order: "desc" }),
     ]) {
-      const res = await rpRequest(h, path);
+      const res = await operatorRequest(h, path);
       expect(res.status).toBe(400);
     }
   });
@@ -210,7 +208,7 @@ describe("RP-authenticated management list, audit, and stats API", () => {
     const rolePages = [];
     let roleCursor: string | undefined;
     do {
-      const res = await rpRequest(h, withQuery("/v1/roles", { limit: 2, cursor: roleCursor }));
+      const res = await operatorRequest(h, withQuery("/v1/roles", { limit: 2, cursor: roleCursor }));
       expect(res.status).toBe(200);
       const page = RoleListResponseSchema.parse(await res.json());
       rolePages.push(page);
@@ -224,18 +222,18 @@ describe("RP-authenticated management list, audit, and stats API", () => {
     ]);
 
     const filteredRoles = RoleListResponseSchema.parse(
-      await (await rpRequest(h, "/v1/roles?q=billing%20operations")).json(),
+      await (await operatorRequest(h, "/v1/roles?q=billing%20operations")).json(),
     );
     expect(filteredRoles.roles.map((role) => role.name)).toEqual(["billing:read"]);
     expect(filteredRoles).toHaveProperty("nextCursor", null);
 
     const groups = GroupListResponseSchema.parse(
-      await (await rpRequest(h, "/v1/groups?limit=2&sort=created_at&order=desc")).json(),
+      await (await operatorRequest(h, "/v1/groups?limit=2&sort=created_at&order=desc")).json(),
     );
     expect(groups.groups).toHaveLength(2);
     expect(groups.nextCursor).toBeTruthy();
     const groupsPageTwo = GroupListResponseSchema.parse(
-      await (await rpRequest(h, withQuery("/v1/groups", {
+      await (await operatorRequest(h, withQuery("/v1/groups", {
         limit: 2,
         sort: "created_at",
         order: "desc",
@@ -270,12 +268,12 @@ describe("RP-authenticated management list, audit, and stats API", () => {
     expect(await consumeRegistrationInvite(h.db, ids[2]!, userId, at - 500)).toBe(true);
 
     const first = InviteListResponseSchema.parse(
-      await (await rpRequest(h, "/v1/invites?limit=2")).json(),
+      await (await operatorRequest(h, "/v1/invites?limit=2")).json(),
     );
     expect(first.invites.map((invite) => invite.label)).toEqual(["active", "expired"]);
     expect(first.nextCursor).toBeTruthy();
     const second = InviteListResponseSchema.parse(
-      await (await rpRequest(h, withQuery("/v1/invites", {
+      await (await operatorRequest(h, withQuery("/v1/invites", {
         limit: 2,
         cursor: first.nextCursor ?? undefined,
       }))).json(),
@@ -290,7 +288,7 @@ describe("RP-authenticated management list, audit, and stats API", () => {
       ["expired", ["expired"]],
       ["consumed", ["consumed"]],
     ] as const) {
-      const res = await rpRequest(h, `/v1/invites?status=${status}`);
+      const res = await operatorRequest(h, `/v1/invites?status=${status}`);
       expect(res.status).toBe(200);
       const body = InviteListResponseSchema.parse(await res.json());
       expect(body.invites.map((invite) => [invite.label, invite.status])).toEqual(
@@ -299,7 +297,7 @@ describe("RP-authenticated management list, audit, and stats API", () => {
     }
 
     const byExpiry = InviteListResponseSchema.parse(
-      await (await rpRequest(h, "/v1/invites?sort=expires_at&order=asc")).json(),
+      await (await operatorRequest(h, "/v1/invites?sort=expires_at&order=asc")).json(),
     );
     expect(byExpiry.invites.map((invite) => invite.label)).toEqual(["expired", "active", "consumed"]);
   });
@@ -320,7 +318,7 @@ describe("RP-authenticated management list, audit, and stats API", () => {
     const pages = [];
     let cursor: string | undefined;
     do {
-      const res = await rpRequest(h, withQuery("/v1/audit", { limit: 2, cursor }));
+      const res = await operatorRequest(h, withQuery("/v1/audit", { limit: 2, cursor }));
       expect(res.status).toBe(200);
       const page = AuditListResponseSchema.parse(await res.json());
       pages.push(page);
@@ -333,7 +331,7 @@ describe("RP-authenticated management list, audit, and stats API", () => {
       expect(auditEvents[i - 1]!.createdAt).toBeGreaterThanOrEqual(auditEvents[i]!.createdAt);
     }
 
-    const filtered = await rpRequest(h, withQuery("/v1/audit", {
+    const filtered = await operatorRequest(h, withQuery("/v1/audit", {
       action: "role.created",
       actor: "rp:default",
       from: base,
@@ -345,7 +343,7 @@ describe("RP-authenticated management list, audit, and stats API", () => {
     expect(filteredBody.events).toHaveLength(2);
     expect(filteredBody.events.every((event) => event.action === "role.created")).toBe(true);
 
-    const target = await rpRequest(h, `/v1/audit?target=${encodeURIComponent("role:admin")}`);
+    const target = await operatorRequest(h, `/v1/audit?target=${encodeURIComponent("role:admin")}`);
     expect(AuditListResponseSchema.parse(await target.json()).events).toHaveLength(1);
   });
 
@@ -366,7 +364,7 @@ describe("RP-authenticated management list, audit, and stats API", () => {
       action: "stats.test",
     });
 
-    const res = await rpRequest(h, "/v1/stats");
+    const res = await operatorRequest(h, "/v1/stats");
     expect(res.status).toBe(200);
     const stats = StatsResponseSchema.parse(await res.json());
     expect(stats.counts).toMatchObject({

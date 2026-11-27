@@ -2,7 +2,9 @@ import { z } from "zod";
 import { normalizeOrigin, type NormalizedOrigin } from "./domain-verify.js";
 
 export const DEFAULT_CLIENT_SECRET = "dev-client-secret-change-me";
+export const DEFAULT_OPERATOR_TOKEN = "dev-operator-token-change-me!!";
 export const DEFAULT_APP_SUB_PEPPER = "dev-only-change-me-32-bytes-minimum!!";
+export const DEFAULT_JWKS_ENCRYPTION_KEY = "dev-jwks-key-change-me-32-bytes-min!!";
 export const DEFAULT_ALLOWED_ORIGINS =
   "http://localhost:3000,http://localhost:4000,http://localhost:5173";
 
@@ -119,13 +121,22 @@ export const envSchema = z
 
     CLIENT_ID: z.string().min(1).default("default"),
     CLIENT_SECRET: z.string().min(8).default(DEFAULT_CLIENT_SECRET),
+    OPERATOR_TOKEN: z.string().min(16).default(DEFAULT_OPERATOR_TOKEN),
     APP_SUB_PEPPER: z.string().min(16).default(DEFAULT_APP_SUB_PEPPER),
+    JWKS_ENCRYPTION_KEY: z.string().min(16).default(DEFAULT_JWKS_ENCRYPTION_KEY),
+    JWKS_ENCRYPTION_KEY_PREVIOUS: z.string().min(16).optional(),
 
     EMAIL_PROVIDER: z.enum(["disabled", "console", "webhook"]).default("disabled"),
     EMAIL_FROM: z.string().optional(),
     EMAIL_WEBHOOK_URL: z.url().optional(),
 
     LOG_LEVEL: z.enum(["debug", "info", "warn", "error"]).default("info"),
+    KOMISAR_OTEL: z
+      .preprocess(
+        (value) => (typeof value === "string" ? value.trim().toLowerCase() : value),
+        z.enum(["disabled", "enabled"]),
+      )
+      .default("disabled"),
   })
   .superRefine((val, ctx) => {
     if (val.TRUST_PROXY !== undefined) {
@@ -201,11 +212,28 @@ export const envSchema = z
           message: "CLIENT_SECRET must be changed from the development default and be at least 16 characters in production",
         });
       }
+      if (val.OPERATOR_TOKEN === DEFAULT_OPERATOR_TOKEN || val.OPERATOR_TOKEN.length < 24) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["OPERATOR_TOKEN"],
+          message: "OPERATOR_TOKEN must be changed from the development default and be at least 24 characters in production",
+        });
+      }
       if (val.APP_SUB_PEPPER === DEFAULT_APP_SUB_PEPPER || val.APP_SUB_PEPPER.length < 24) {
         ctx.addIssue({
           code: "custom",
           path: ["APP_SUB_PEPPER"],
           message: "APP_SUB_PEPPER must be changed from the development default and be at least 24 characters in production",
+        });
+      }
+      if (
+        val.JWKS_ENCRYPTION_KEY === DEFAULT_JWKS_ENCRYPTION_KEY ||
+        val.JWKS_ENCRYPTION_KEY.length < 24
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["JWKS_ENCRYPTION_KEY"],
+          message: "JWKS_ENCRYPTION_KEY must be changed from the development default and be at least 24 characters in production",
         });
       }
     }

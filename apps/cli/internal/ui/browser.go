@@ -8,8 +8,8 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/charmbracelet/x/ansi"
 	"github.com/EpicQuest-Studios/komisar/apps/cli/internal/client"
+	"github.com/charmbracelet/x/ansi"
 )
 
 const (

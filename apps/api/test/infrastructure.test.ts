@@ -7,6 +7,8 @@ import { randomBytes, randomUUID } from "node:crypto";
 import {
   DEFAULT_APP_SUB_PEPPER,
   DEFAULT_CLIENT_SECRET,
+  DEFAULT_JWKS_ENCRYPTION_KEY,
+  DEFAULT_OPERATOR_TOKEN,
   envSchema,
   isOriginAllowed,
   parseAllowedOrigins,
@@ -16,6 +18,7 @@ import {
   consumeEmailVerification,
   createDb,
   findActiveEmailVerificationByTokenHash,
+  getActiveJwksKey,
   getAuthRequest,
   getUserById,
   insertAuthRequest,
@@ -26,7 +29,7 @@ import {
   ping,
   pruneExpired,
 } from "@komisar/db";
-import { sha256 } from "@komisar/crypto";
+import { decryptPrivateJwk, sha256 } from "@komisar/crypto";
 import { DiscoveryDocumentSchema } from "@komisar/contracts";
 import { createMemoryRateLimiter } from "@komisar/ratelimit";
 import {
@@ -36,6 +39,11 @@ import {
   createEmailProvider,
 } from "../src/lib/email.js";
 import { reqMeta } from "../src/lib/audit.js";
+import {
+  ensureSigningKey,
+  invalidateJwksCache,
+  loadSigningKey,
+} from "../src/lib/jwks.js";
 import { createTestHarness } from "./helpers.js";
 
 afterEach(() => {
@@ -57,21 +65,77 @@ describe("configuration and origin allowlist", () => {
     const prod = envSchema.safeParse({
       NODE_ENV: "production",
       CLIENT_SECRET: DEFAULT_CLIENT_SECRET,
+      OPERATOR_TOKEN: DEFAULT_OPERATOR_TOKEN,
       APP_SUB_PEPPER: DEFAULT_APP_SUB_PEPPER,
+      JWKS_ENCRYPTION_KEY: DEFAULT_JWKS_ENCRYPTION_KEY,
     });
     expect(prod.success).toBe(false);
     if (!prod.success) {
       const paths = prod.error.issues.map((issue) => issue.path.join("."));
       expect(paths).toContain("CLIENT_SECRET");
+      expect(paths).toContain("OPERATOR_TOKEN");
       expect(paths).toContain("APP_SUB_PEPPER");
+      expect(paths).toContain("JWKS_ENCRYPTION_KEY");
     }
 
     const goodProd = envSchema.safeParse({
       NODE_ENV: "production",
       CLIENT_SECRET: "prod-secret-with-enough-length",
+      OPERATOR_TOKEN: "prod-operator-token-enough!",
       APP_SUB_PEPPER: "prod-pepper-with-enough-length",
+      JWKS_ENCRYPTION_KEY: "prod-jwks-key-with-enough-length",
     });
     expect(goodProd.success).toBe(true);
+  });
+
+  it("rejects default and short OPERATOR_TOKEN values in production only", () => {
+    const prod = {
+      NODE_ENV: "production",
+      CLIENT_SECRET: "prod-secret-with-enough-length",
+      OPERATOR_TOKEN: "prod-operator-token-enough!",
+      APP_SUB_PEPPER: "prod-pepper-with-enough-length",
+      JWKS_ENCRYPTION_KEY: "prod-jwks-key-with-enough-length",
+    };
+    expect(envSchema.safeParse(prod).success).toBe(true);
+    expect(
+      envSchema.safeParse({ ...prod, OPERATOR_TOKEN: DEFAULT_OPERATOR_TOKEN }).success,
+    ).toBe(false);
+    expect(
+      envSchema.safeParse({ ...prod, OPERATOR_TOKEN: "sixteen-chars-here" }).success,
+    ).toBe(false);
+    expect(
+      envSchema.parse({ NODE_ENV: "test", OPERATOR_TOKEN: "sixteen-chars-here" }).OPERATOR_TOKEN,
+    ).toBe("sixteen-chars-here");
+    expect(
+      envSchema.safeParse({ NODE_ENV: "test", OPERATOR_TOKEN: "too-short" }).success,
+    ).toBe(false);
+    expect(envSchema.parse({ NODE_ENV: "test" }).OPERATOR_TOKEN).toBe(DEFAULT_OPERATOR_TOKEN);
+  });
+
+  it("rejects default and short JWKS_ENCRYPTION_KEY values in production", () => {
+    const prod = {
+      NODE_ENV: "production",
+      CLIENT_SECRET: "prod-secret-with-enough-length",
+      OPERATOR_TOKEN: "prod-operator-token-enough!",
+      APP_SUB_PEPPER: "prod-pepper-with-enough-length",
+    };
+    // Omitting the key falls back to the development default, which production
+    // validation must reject just like an explicitly short key.
+    const defaulted = envSchema.safeParse(prod);
+    expect(defaulted.success).toBe(false);
+    if (!defaulted.success) {
+      const paths = defaulted.error.issues.map((issue) => issue.path.join("."));
+      expect(paths).toContain("JWKS_ENCRYPTION_KEY");
+    }
+    expect(
+      envSchema.safeParse({ ...prod, JWKS_ENCRYPTION_KEY: DEFAULT_JWKS_ENCRYPTION_KEY }).success,
+    ).toBe(false);
+    expect(
+      envSchema.safeParse({ ...prod, JWKS_ENCRYPTION_KEY: "sixteen-chars-here" }).success,
+    ).toBe(false);
+    expect(
+      envSchema.safeParse({ ...prod, JWKS_ENCRYPTION_KEY: "jwks-key-with-24+-characters" }).success,
+    ).toBe(true);
   });
 
   it("normalizes comma-separated allowed origins and requires webhook URL", () => {
@@ -193,6 +257,71 @@ describe("SQLite zero-config database and janitor", () => {
   });
 });
 
+describe("JWKS signing-key encryption", () => {
+  const testEnv = (overrides: Record<string, unknown> = {}) =>
+    envSchema.parse({
+      NODE_ENV: "test",
+      DATABASE_URL: ":memory:",
+      APP_SUB_PEPPER: "pepper-before-pepper-before!",
+      JWKS_ENCRYPTION_KEY: "jwks-encryption-key-with-length",
+      ...overrides,
+    });
+
+  it("keeps the signing key readable when APP_SUB_PEPPER rotates", async () => {
+    const db = await createDb(":memory:");
+    const before = testEnv();
+    const created = await ensureSigningKey(
+      db,
+      before.JWKS_ENCRYPTION_KEY,
+      before.JWKS_ENCRYPTION_KEY_PREVIOUS,
+    );
+    invalidateJwksCache(db);
+
+    // The pepper derives pairwise subjects only; rotating it must not break
+    // JWKS decryption because the KEK comes from JWKS_ENCRYPTION_KEY.
+    const after = testEnv({ APP_SUB_PEPPER: "pepper-after-pepper-after!!" });
+    const loaded = await loadSigningKey(
+      db,
+      after.JWKS_ENCRYPTION_KEY,
+      after.JWKS_ENCRYPTION_KEY_PREVIOUS,
+    );
+    expect(loaded?.kid).toBe(created.kid);
+    invalidateJwksCache(db);
+    const ensured = await ensureSigningKey(
+      db,
+      after.JWKS_ENCRYPTION_KEY,
+      after.JWKS_ENCRYPTION_KEY_PREVIOUS,
+    );
+    expect(ensured.kid).toBe(created.kid);
+    await db.close();
+  });
+
+  it("re-encrypts a stored signing key via JWKS_ENCRYPTION_KEY_PREVIOUS", async () => {
+    const db = await createDb(":memory:");
+    const oldKek = "old-jwks-key-old-jwks-key!!";
+    const newKek = "new-jwks-key-new-jwks-key!!";
+    const created = await ensureSigningKey(db, oldKek);
+    invalidateJwksCache(db);
+
+    // Without the previous key, the wrong KEK cannot unwrap the stored key.
+    await expect(loadSigningKey(db, newKek)).rejects.toThrow();
+
+    const rotated = await ensureSigningKey(db, newKek, oldKek);
+    expect(rotated.kid).toBe(created.kid);
+    const row = await getActiveJwksKey(db);
+    const stored = JSON.parse(row!.private_jwk);
+    expect(() => decryptPrivateJwk(stored, oldKek)).toThrow();
+    expect(decryptPrivateJwk(stored, newKek).kid).toBe(created.kid);
+
+    // After the in-place re-encryption the retired key is no longer needed.
+    invalidateJwksCache(db);
+    expect((await loadSigningKey(db, newKek))?.kid).toBe(created.kid);
+    invalidateJwksCache(db);
+    expect((await loadSigningKey(db, newKek, oldKek))?.kid).toBe(created.kid);
+    await db.close();
+  });
+});
+
 describe("email provider abstraction", () => {
   const message = {
     to: "person@example.com",
@@ -301,9 +430,15 @@ describe("HTTP surface, documentation assets, metrics, and invariants", () => {
     const noMetricsAuth = await h.app.request("http://test.local/metrics");
     expect(noMetricsAuth.status).toBe(401);
 
-    const goodBasic = `Basic ${Buffer.from("default:dev-client-secret-change-me").toString("base64")}`;
+    // RP client credentials no longer authorize the operator metrics surface.
+    const rpBasic = `Basic ${Buffer.from("default:dev-client-secret-change-me").toString("base64")}`;
+    const rpMetrics = await h.app.request("http://test.local/metrics", {
+      headers: { authorization: rpBasic },
+    });
+    expect(rpMetrics.status).toBe(401);
+
     const metrics = await h.app.request("http://test.local/metrics", {
-      headers: { authorization: goodBasic },
+      headers: { authorization: `Bearer ${h.env.OPERATOR_TOKEN}` },
     });
     expect(metrics.status).toBe(200);
     const text = await metrics.text();
@@ -312,7 +447,7 @@ describe("HTTP surface, documentation assets, metrics, and invariants", () => {
     expect(text).not.toContain("tenants");
 
     const badMetricsAuth = await h.app.request("http://test.local/metrics", {
-      headers: { authorization: "Basic d3Jvbmc6c2VjcmV0" },
+      headers: { authorization: "Bearer wrong-operator-token" },
     });
     expect(badMetricsAuth.status).toBe(401);
   });

@@ -14,12 +14,14 @@ func TestSaveLoadPermissionsAndRedaction(t *testing.T) {
 	file := NewFile()
 	file.ActiveProfile = "local"
 	file.Profiles["local"] = Profile{
-		URL:             "http://localhost:3000",
-		ClientID:        "default",
-		ClientSecretEnv: "KOMISAR_CLIENT_SECRET",
-		ClientSecret:    "stored-secret",
-		Theme:           "dark",
-		DefaultLimit:    25,
+		URL:              "http://localhost:3000",
+		ClientID:         "default",
+		ClientSecretEnv:  "KOMISAR_CLIENT_SECRET",
+		ClientSecret:     "stored-secret",
+		OperatorTokenEnv: "KOMISAR_OPERATOR_TOKEN",
+		OperatorToken:    "stored-token",
+		Theme:            "dark",
+		DefaultLimit:     25,
 	}
 	if err := Save(path, file); err != nil {
 		t.Fatalf("Save: %v", err)
@@ -35,22 +37,25 @@ func TestSaveLoadPermissionsAndRedaction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if loaded.ActiveProfile != "local" || loaded.Profiles["local"].ClientSecret != "stored-secret" {
+	if loaded.ActiveProfile != "local" || loaded.Profiles["local"].ClientSecret != "stored-secret" || loaded.Profiles["local"].OperatorToken != "stored-token" {
 		t.Fatalf("round-trip mismatch: %+v", loaded)
 	}
 	redacted := Redacted(loaded)
-	if redacted.Profiles["local"].ClientSecret == "stored-secret" {
+	if redacted.Profiles["local"].ClientSecret == "stored-secret" || redacted.Profiles["local"].OperatorToken == "stored-token" {
 		t.Fatal("redacted config contains stored secret")
 	}
 	data, err := json.Marshal(redacted)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(data), "stored-secret") {
+	if strings.Contains(string(data), "stored-secret") || strings.Contains(string(data), "stored-token") {
 		t.Fatalf("redacted JSON leaks secret: %s", data)
 	}
 	if SecretSource(loaded.Profiles["local"]) != "env:KOMISAR_CLIENT_SECRET" {
 		t.Fatalf("unexpected secret source: %s", SecretSource(loaded.Profiles["local"]))
+	}
+	if OperatorTokenSource(loaded.Profiles["local"]) != "env:KOMISAR_OPERATOR_TOKEN" {
+		t.Fatalf("unexpected token source: %s", OperatorTokenSource(loaded.Profiles["local"]))
 	}
 }
 
@@ -69,10 +74,10 @@ func TestDefaultPathUsesXDGConfigHome(t *testing.T) {
 
 func TestRedactedStripsURLUserinfo(t *testing.T) {
 	file := NewFile()
-	file.Profiles["manual"] = Profile{URL: "http://user:secret@example.test", ClientID: "client", ClientSecret: "secret"}
+	file.Profiles["manual"] = Profile{URL: "http://user:secret@example.test", ClientID: "client", ClientSecret: "secret", OperatorToken: "token"}
 	redacted := Redacted(file)
 	profile := redacted.Profiles["manual"]
-	if strings.Contains(profile.URL, "secret") || strings.Contains(profile.ClientSecret, "secret") {
+	if strings.Contains(profile.URL, "secret") || strings.Contains(profile.ClientSecret, "secret") || strings.Contains(profile.OperatorToken, "token") {
 		t.Fatalf("redaction leaked secret material: %+v", profile)
 	}
 	if profile.URL != "http://example.test" {
@@ -86,15 +91,18 @@ func TestResolvePrecedenceFlagEnvProfileDefaults(t *testing.T) {
 	file.Theme = "dark"
 	file.DefaultLimit = 40
 	file.Profiles["prod"] = Profile{
-		URL:             "https://profile.example.com/",
-		ClientID:        "profile-id",
-		ClientSecretEnv: "PROFILE_SECRET",
-		ClientSecret:    "stored-profile-secret",
-		Theme:           "light",
-		DefaultLimit:    25,
+		URL:              "https://profile.example.com/",
+		ClientID:         "profile-id",
+		ClientSecretEnv:  "PROFILE_SECRET",
+		ClientSecret:     "stored-profile-secret",
+		OperatorTokenEnv: "PROFILE_TOKEN",
+		OperatorToken:    "stored-profile-token",
+		Theme:            "light",
+		DefaultLimit:     25,
 	}
 	env := map[string]string{
 		"PROFILE_SECRET":        "secret-from-profile-env",
+		"PROFILE_TOKEN":         "token-from-profile-env",
 		"KOMISAR_URL":           "https://env.example.com/",
 		"KOMISAR_CLIENT_ID":     "env-id",
 		"KOMISAR_THEME":         "dark",
@@ -118,6 +126,9 @@ func TestResolvePrecedenceFlagEnvProfileDefaults(t *testing.T) {
 	if resolved.ClientSecret != "secret-from-profile-env" {
 		t.Fatalf("profile secret env was not resolved: %q", resolved.ClientSecret)
 	}
+	if resolved.OperatorToken != "token-from-profile-env" {
+		t.Fatalf("profile token env was not resolved: %q", resolved.OperatorToken)
+	}
 	if resolved.Theme != "dark" || resolved.DefaultLimit != 75 {
 		t.Fatalf("env theme/limit not applied: %+v", resolved)
 	}
@@ -126,6 +137,7 @@ func TestResolvePrecedenceFlagEnvProfileDefaults(t *testing.T) {
 		URL:               "https://flag.example.com/",
 		ClientID:          "flag-id",
 		ClientSecret:      "flag-secret",
+		OperatorToken:     "flag-token",
 		Theme:             "light",
 		DefaultLimit:      10,
 		DefaultLimitIsSet: true,
@@ -134,7 +146,7 @@ func TestResolvePrecedenceFlagEnvProfileDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resolve flag layer: %v", err)
 	}
-	if resolved.URL != "https://flag.example.com" || resolved.ClientID != "flag-id" || resolved.ClientSecret != "flag-secret" {
+	if resolved.URL != "https://flag.example.com" || resolved.ClientID != "flag-id" || resolved.ClientSecret != "flag-secret" || resolved.OperatorToken != "flag-token" {
 		t.Fatalf("flags did not win: %+v", resolved)
 	}
 	if resolved.Theme != "light" || resolved.DefaultLimit != 10 {
@@ -151,7 +163,7 @@ func TestResolvePrecedenceFlagEnvProfileDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resolve profile layer: %v", err)
 	}
-	if resolved.URL != "https://profile.example.com" || resolved.ClientID != "profile-id" || resolved.ClientSecret != "stored-profile-secret" {
+	if resolved.URL != "https://profile.example.com" || resolved.ClientID != "profile-id" || resolved.ClientSecret != "stored-profile-secret" || resolved.OperatorToken != "stored-profile-token" {
 		t.Fatalf("profile layer mismatch: %+v", resolved)
 	}
 	if resolved.Theme != "light" || resolved.DefaultLimit != 25 {
@@ -169,12 +181,13 @@ func TestResolveEnvironmentProfileSelectionAndGenericFallbacks(t *testing.T) {
 		"KOMISAR_URL":     "http://env.example.com",
 		"CLIENT_ID":       "generic-id",
 		"CLIENT_SECRET":   "generic-secret",
+		"OPERATOR_TOKEN":  "generic-token",
 	}
 	resolved, err := Resolve(file, Flags{}, func(name string) string { return env[name] })
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
 	}
-	if resolved.ProfileName != "two" || resolved.URL != "http://env.example.com" || resolved.ClientID != "generic-id" || resolved.ClientSecret != "generic-secret" {
+	if resolved.ProfileName != "two" || resolved.URL != "http://env.example.com" || resolved.ClientID != "generic-id" || resolved.ClientSecret != "generic-secret" || resolved.OperatorToken != "generic-token" {
 		t.Fatalf("unexpected resolution: %+v", resolved)
 	}
 	if resolved.ProfileName != "two" || file.Profiles[resolved.ProfileName].URL != "http://two.example.com" {

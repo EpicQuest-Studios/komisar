@@ -34,7 +34,7 @@ import {
 } from "@komisar/db";
 import type { AppDeps } from "../app.js";
 import { audit, reqMeta } from "../lib/audit.js";
-import { authenticateRpClient } from "../lib/rp-auth.js";
+import { authenticateOperator } from "../lib/operator-auth.js";
 import { cursorQueryParam, limitQueryParam, orderQueryParam } from "../lib/list-query.js";
 import { abortTx, transact } from "../lib/tx.js";
 import { pairwiseSubForUser, resolveUserBySub, resolveUserBySubInDb } from "../lib/user-resolution.js";
@@ -75,11 +75,11 @@ function isUniqueViolation(error: unknown): boolean {
   return message.includes("UNIQUE constraint failed") || message.includes("duplicate key value");
 }
 
-async function rpAuthorized(
-  c: Parameters<typeof authenticateRpClient>[0],
+function operatorAuthorized(
+  c: Parameters<typeof authenticateOperator>[0],
   deps: AppDeps,
-): Promise<boolean> {
-  return (await authenticateRpClient(c, deps)).authorized;
+): boolean {
+  return authenticateOperator(c, deps).authorized;
 }
 
 function rbacNameParam(c: { req: { param: (name: string) => string } }, param: string): string {
@@ -127,14 +127,13 @@ async function resolvePathUser(deps: AppDeps, db: Db, sub: string): Promise<User
 
 export function rbacRoutes(deps: AppDeps) {
   const app = new Hono();
-  const actor = `rp:${deps.env.CLIENT_ID}`;
+  const actor = "operator";
 
   app.post("/v1/roles", async (c) => {
-    const auth = await authenticateRpClient(c, deps);
-    if (!auth.authorized) {
-      return c.json(err("invalid_client", "unknown client credentials"), 401);
+    if (!operatorAuthorized(c, deps)) {
+      return c.json(err("unauthorized", "invalid operator token"), 401);
     }
-    const body = RoleCreateRequestSchema.parse(auth.body);
+    const body = RoleCreateRequestSchema.parse(await c.req.json());
     const createdAt = Date.now();
     const role = {
       id: uuidv7(),
@@ -168,8 +167,8 @@ export function rbacRoutes(deps: AppDeps) {
   });
 
   app.get("/v1/roles", async (c) => {
-    if (!(await rpAuthorized(c, deps))) {
-      return c.json(err("invalid_client", "unknown client credentials"), 401);
+    if (!operatorAuthorized(c, deps)) {
+      return c.json(err("unauthorized", "invalid operator token"), 401);
     }
     const query = RbacListQuerySchema.parse({
       limit: c.req.query("limit"),
@@ -183,8 +182,8 @@ export function rbacRoutes(deps: AppDeps) {
   });
 
   app.delete("/v1/roles/:name", async (c) => {
-    if (!(await rpAuthorized(c, deps))) {
-      return c.json(err("invalid_client", "unknown client credentials"), 401);
+    if (!operatorAuthorized(c, deps)) {
+      return c.json(err("unauthorized", "invalid operator token"), 401);
     }
     const name = rbacNameParam(c, "name");
     const deleted = await transact(deps.db, async (tx) => {
@@ -197,11 +196,10 @@ export function rbacRoutes(deps: AppDeps) {
   });
 
   app.post("/v1/groups", async (c) => {
-    const auth = await authenticateRpClient(c, deps);
-    if (!auth.authorized) {
-      return c.json(err("invalid_client", "unknown client credentials"), 401);
+    if (!operatorAuthorized(c, deps)) {
+      return c.json(err("unauthorized", "invalid operator token"), 401);
     }
-    const body = GroupCreateRequestSchema.parse(auth.body);
+    const body = GroupCreateRequestSchema.parse(await c.req.json());
     const createdAt = Date.now();
     const group = {
       id: uuidv7(),
@@ -235,8 +233,8 @@ export function rbacRoutes(deps: AppDeps) {
   });
 
   app.get("/v1/groups", async (c) => {
-    if (!(await rpAuthorized(c, deps))) {
-      return c.json(err("invalid_client", "unknown client credentials"), 401);
+    if (!operatorAuthorized(c, deps)) {
+      return c.json(err("unauthorized", "invalid operator token"), 401);
     }
     const query = RbacListQuerySchema.parse({
       limit: c.req.query("limit"),
@@ -250,8 +248,8 @@ export function rbacRoutes(deps: AppDeps) {
   });
 
   app.delete("/v1/groups/:name", async (c) => {
-    if (!(await rpAuthorized(c, deps))) {
-      return c.json(err("invalid_client", "unknown client credentials"), 401);
+    if (!operatorAuthorized(c, deps)) {
+      return c.json(err("unauthorized", "invalid operator token"), 401);
     }
     const name = rbacNameParam(c, "name");
     const deleted = await transact(deps.db, async (tx) => {
@@ -264,8 +262,8 @@ export function rbacRoutes(deps: AppDeps) {
   });
 
   app.get("/v1/groups/:name/roles", async (c) => {
-    if (!(await rpAuthorized(c, deps))) {
-      return c.json(err("invalid_client", "unknown client credentials"), 401);
+    if (!operatorAuthorized(c, deps)) {
+      return c.json(err("unauthorized", "invalid operator token"), 401);
     }
     const name = rbacNameParam(c, "name");
     const group = await getGroupByName(deps.db, name);
@@ -274,8 +272,8 @@ export function rbacRoutes(deps: AppDeps) {
   });
 
   app.put("/v1/groups/:name/roles/:role", async (c) => {
-    if (!(await rpAuthorized(c, deps))) {
-      return c.json(err("invalid_client", "unknown client credentials"), 401);
+    if (!operatorAuthorized(c, deps)) {
+      return c.json(err("unauthorized", "invalid operator token"), 401);
     }
     const name = rbacNameParam(c, "name");
     const roleName = rbacNameParam(c, "role");
@@ -300,8 +298,8 @@ export function rbacRoutes(deps: AppDeps) {
   });
 
   app.delete("/v1/groups/:name/roles/:role", async (c) => {
-    if (!(await rpAuthorized(c, deps))) {
-      return c.json(err("invalid_client", "unknown client credentials"), 401);
+    if (!operatorAuthorized(c, deps)) {
+      return c.json(err("unauthorized", "invalid operator token"), 401);
     }
     const name = rbacNameParam(c, "name");
     const roleName = rbacNameParam(c, "role");
@@ -326,8 +324,8 @@ export function rbacRoutes(deps: AppDeps) {
   });
 
   app.get("/v1/users/resolve", async (c) => {
-    if (!(await rpAuthorized(c, deps))) {
-      return c.json(err("invalid_client", "unknown client credentials"), 401);
+    if (!operatorAuthorized(c, deps)) {
+      return c.json(err("unauthorized", "invalid operator token"), 401);
     }
     const identifier = IdentifierSchema.parse(c.req.query("identifier") ?? "");
     const resolved = await resolveUserIdentifier(deps, identifier);
@@ -341,8 +339,8 @@ export function rbacRoutes(deps: AppDeps) {
   });
 
   app.get("/v1/users/:sub/roles", async (c) => {
-    if (!(await rpAuthorized(c, deps))) {
-      return c.json(err("invalid_client", "unknown client credentials"), 401);
+    if (!operatorAuthorized(c, deps)) {
+      return c.json(err("unauthorized", "invalid operator token"), 401);
     }
     const sub = subParam(c);
     const user = await resolvePathUser(deps, deps.db, sub);
@@ -355,8 +353,8 @@ export function rbacRoutes(deps: AppDeps) {
   });
 
   app.put("/v1/users/:sub/roles/:name", async (c) => {
-    if (!(await rpAuthorized(c, deps))) {
-      return c.json(err("invalid_client", "unknown client credentials"), 401);
+    if (!operatorAuthorized(c, deps)) {
+      return c.json(err("unauthorized", "invalid operator token"), 401);
     }
     const sub = subParam(c);
     const roleName = rbacNameParam(c, "name");
@@ -375,8 +373,8 @@ export function rbacRoutes(deps: AppDeps) {
   });
 
   app.delete("/v1/users/:sub/roles/:name", async (c) => {
-    if (!(await rpAuthorized(c, deps))) {
-      return c.json(err("invalid_client", "unknown client credentials"), 401);
+    if (!operatorAuthorized(c, deps)) {
+      return c.json(err("unauthorized", "invalid operator token"), 401);
     }
     const sub = subParam(c);
     const roleName = rbacNameParam(c, "name");
@@ -395,8 +393,8 @@ export function rbacRoutes(deps: AppDeps) {
   });
 
   app.get("/v1/users/:sub/groups", async (c) => {
-    if (!(await rpAuthorized(c, deps))) {
-      return c.json(err("invalid_client", "unknown client credentials"), 401);
+    if (!operatorAuthorized(c, deps)) {
+      return c.json(err("unauthorized", "invalid operator token"), 401);
     }
     const sub = subParam(c);
     const user = await resolvePathUser(deps, deps.db, sub);
@@ -405,8 +403,8 @@ export function rbacRoutes(deps: AppDeps) {
   });
 
   app.put("/v1/users/:sub/groups/:name", async (c) => {
-    if (!(await rpAuthorized(c, deps))) {
-      return c.json(err("invalid_client", "unknown client credentials"), 401);
+    if (!operatorAuthorized(c, deps)) {
+      return c.json(err("unauthorized", "invalid operator token"), 401);
     }
     const sub = subParam(c);
     const groupName = rbacNameParam(c, "name");
@@ -425,8 +423,8 @@ export function rbacRoutes(deps: AppDeps) {
   });
 
   app.delete("/v1/users/:sub/groups/:name", async (c) => {
-    if (!(await rpAuthorized(c, deps))) {
-      return c.json(err("invalid_client", "unknown client credentials"), 401);
+    if (!operatorAuthorized(c, deps)) {
+      return c.json(err("unauthorized", "invalid operator token"), 401);
     }
     const sub = subParam(c);
     const groupName = rbacNameParam(c, "name");

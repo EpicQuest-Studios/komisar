@@ -11,7 +11,7 @@ import {
 import { buildApp } from "../src/app.js";
 import { ensureSigningKey } from "../src/lib/jwks.js";
 import type { EmailMessage, EmailProvider } from "../src/lib/email.js";
-import { jsonRequest, pkcePair } from "./helpers.js";
+import { jsonRequest, operatorAuth, pkcePair } from "./helpers.js";
 
 const counters = vi.hoisted(() => new Map<string, number>());
 
@@ -91,6 +91,7 @@ async function createHarness(
     CLIENT_ID: "default",
     CLIENT_SECRET: "dev-client-secret-change-me",
     APP_SUB_PEPPER: "dev-only-change-me-32-bytes-minimum!!",
+    JWKS_ENCRYPTION_KEY: "dev-jwks-key-change-me-32-bytes-min!!",
     PASSWORD_AUTH_ENABLED: true,
     EMAIL_AUTH_ENABLED: true,
     EMAIL_PROVIDER: "webhook",
@@ -98,7 +99,7 @@ async function createHarness(
     ...overrides,
   });
   const db = await createDb(env.DATABASE_URL);
-  await ensureSigningKey(db, env.APP_SUB_PEPPER);
+  await ensureSigningKey(db, env.JWKS_ENCRYPTION_KEY, env.JWKS_ENCRYPTION_KEY_PREVIOUS);
   const email = new CaptureEmailProvider();
   const app = buildApp(
     { env, db, email },
@@ -278,9 +279,8 @@ describe("username, email, and password authentication foundations", () => {
 
     const invite = await createHarness({ REGISTRATION_MODE: "invite" });
     expect((await passwordRegister(invite, { username: "no-invite" })).res.status).toBe(403);
-    const mint = await jsonRequest(invite.app, "/v1/invites", {
-      client_id: invite.env.CLIENT_ID,
-      client_secret: invite.env.CLIENT_SECRET,
+    const mint = await jsonRequest(invite.app, "/v1/invites", {}, {
+      headers: { authorization: operatorAuth(invite) },
     });
     const inviteBody = await mint.json() as { inviteToken: string };
     const good = await passwordRegister(invite, {
@@ -446,7 +446,7 @@ describe("username, email, and password authentication foundations", () => {
       {
         method: "DELETE",
         headers: {
-          authorization: `Basic ${Buffer.from(`${h.env.CLIENT_ID}:${h.env.CLIENT_SECRET}`).toString("base64")}`,
+          authorization: operatorAuth(h),
         },
       },
     );

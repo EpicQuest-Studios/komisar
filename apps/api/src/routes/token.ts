@@ -28,11 +28,8 @@ import { ACR_EMAIL, ACR_PASSKEY, ACR_PASSWORD } from "@komisar/contracts";
 import type { AppDeps } from "../app.js";
 import { ensureSigningKey, loadPublicJwks, loadSigningKey } from "../lib/jwks.js";
 import { audit, reqMeta } from "../lib/audit.js";
-import {
-  authenticateRpClient,
-  clientCredentialsValid,
-  parseBasicAuth,
-} from "../lib/rp-auth.js";
+import { clientCredentialsValid, parseBasicAuth } from "../lib/rp-auth.js";
+import { authenticateOperator } from "../lib/operator-auth.js";
 import { abortTx, transact } from "../lib/tx.js";
 import { resolveUserBySub } from "../lib/user-resolution.js";
 
@@ -50,13 +47,14 @@ interface CeremonyCtx {
   actor?: string | undefined;
 }
 
-// Server-to-server relying-party authentication: client credentials arrive in
-// an optional JSON/form body or via HTTP Basic auth (the only option for GET).
-async function rpClientAuthorized(
-  c: Parameters<typeof authenticateRpClient>[0],
+// Server-to-server operator authentication for the user-management endpoints:
+// `Authorization: Bearer <OPERATOR_TOKEN>` (the only option for GET). The RP
+// CLIENT_ID/CLIENT_SECRET pair authorizes only POST /v1/token.
+function operatorAuthorized(
+  c: Parameters<typeof authenticateOperator>[0],
   deps: AppDeps,
-): Promise<boolean> {
-  return (await authenticateRpClient(c, deps)).authorized;
+): boolean {
+  return authenticateOperator(c, deps).authorized;
 }
 
 // The service is single-tenant. Pairwise subjects are resolved through the
@@ -130,8 +128,16 @@ export function tokenRoutes(deps: AppDeps) {
       return c.json(err("invalid_client", "unknown client credentials"), 401);
     }
 
-    let signingKey = await loadSigningKey(deps.db, deps.env.APP_SUB_PEPPER);
-    signingKey ??= await ensureSigningKey(deps.db, deps.env.APP_SUB_PEPPER);
+    let signingKey = await loadSigningKey(
+      deps.db,
+      deps.env.JWKS_ENCRYPTION_KEY,
+      deps.env.JWKS_ENCRYPTION_KEY_PREVIOUS,
+    );
+    signingKey ??= await ensureSigningKey(
+      deps.db,
+      deps.env.JWKS_ENCRYPTION_KEY,
+      deps.env.JWKS_ENCRYPTION_KEY_PREVIOUS,
+    );
 
     const prepared = await transact(deps.db, async (tx) => {
       const codeRow = await getAuthorizationCodeByHash(tx, sha256(body.code));
@@ -216,11 +222,11 @@ export function tokenRoutes(deps: AppDeps) {
     });
   });
 
-  // RP-driven GDPR Art. 17 erasure by pairwise subject.
+  // Operator-driven GDPR Art. 17 erasure by pairwise subject.
   app.delete("/v1/users/:sub", async (c) => {
     const sub = c.req.param("sub");
-    if (!(await rpClientAuthorized(c, deps))) {
-      return c.json(err("invalid_client", "unknown client credentials"), 401);
+    if (!operatorAuthorized(c, deps)) {
+      return c.json(err("unauthorized", "invalid operator token"), 401);
     }
     const user = await resolveUserBySub(deps, sub);
     if (!user) return c.json(err("not_found", "user not found"), 404);
@@ -228,7 +234,7 @@ export function tokenRoutes(deps: AppDeps) {
     const deleted = await withTx(deps.db, async (tx) => {
       const ok = await deleteUser(tx, user.id);
       if (ok) {
-        await audit(tx, "user.erased", sub, `rp:${deps.env.CLIENT_ID}`, reqMeta(c, deps.env));
+        await audit(tx, "user.erased", sub, "operator", reqMeta(c, deps.env));
       }
       return ok;
     });
@@ -236,12 +242,12 @@ export function tokenRoutes(deps: AppDeps) {
     return c.json({ ok: true });
   });
 
-  // RP-authenticated credential inventory for a pairwise subject. Returns safe
-  // metadata only — public key material, counters, and handles never leave.
+  // Operator-authenticated credential inventory for a pairwise subject. Returns
+  // safe metadata only — public key material, counters, and handles never leave.
   app.get("/v1/users/:sub/credentials", async (c) => {
     const sub = c.req.param("sub");
-    if (!(await rpClientAuthorized(c, deps))) {
-      return c.json(err("invalid_client", "unknown client credentials"), 401);
+    if (!operatorAuthorized(c, deps)) {
+      return c.json(err("unauthorized", "invalid operator token"), 401);
     }
     const user = await resolveUserBySub(deps, sub);
     if (!user) return c.json(err("not_found", "user not found"), 404);
@@ -255,8 +261,8 @@ export function tokenRoutes(deps: AppDeps) {
   app.delete("/v1/users/:sub/credentials/:credentialId", async (c) => {
     const sub = c.req.param("sub");
     const credentialId = c.req.param("credentialId");
-    if (!(await rpClientAuthorized(c, deps))) {
-      return c.json(err("invalid_client", "unknown client credentials"), 401);
+    if (!operatorAuthorized(c, deps)) {
+      return c.json(err("unauthorized", "invalid operator token"), 401);
     }
     const user = await resolveUserBySub(deps, sub);
     if (!user) return c.json(err("not_found", "user not found"), 404);
@@ -281,7 +287,7 @@ export function tokenRoutes(deps: AppDeps) {
         tx,
         "credential.revoked",
         sub,
-        `rp:${deps.env.CLIENT_ID}`,
+        "operator",
         reqMeta(c, deps.env),
       );
       return { remaining: credentials.length - 1 };
