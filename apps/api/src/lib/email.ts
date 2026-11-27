@@ -1,4 +1,5 @@
 import type { Env } from "@komisar/config";
+import { recordHttpClientRequest } from "./otel.js";
 
 export interface EmailMessage {
   to: string;
@@ -67,21 +68,43 @@ export class WebhookEmailProvider implements EmailProvider {
   ) {}
 
   private async post(kind: string, message: EmailMessage): Promise<void> {
-    const res = await fetch(this.webhookUrl, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        kind,
-        message: {
-          ...message,
-          from: message.from ?? this.from,
-        },
-      }),
-      redirect: "error",
-      signal: AbortSignal.timeout(8_000),
-    });
-    if (!res.ok) {
-      throw new Error(`email webhook returned HTTP ${res.status}`);
+    const parsedUrl = new URL(this.webhookUrl);
+    const start = performance.now();
+    let status: number | undefined;
+    let errorType: string | undefined;
+    try {
+      const res = await fetch(this.webhookUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          kind,
+          message: {
+            ...message,
+            from: message.from ?? this.from,
+          },
+        }),
+        redirect: "error",
+        signal: AbortSignal.timeout(8_000),
+      });
+      status = res.status;
+      if (!res.ok) {
+        errorType = String(res.status);
+        throw new Error(`email webhook returned HTTP ${res.status}`);
+      }
+    } catch (err) {
+      if (!errorType) {
+        errorType = err instanceof Error ? err.name : "Error";
+      }
+      throw err;
+    } finally {
+      recordHttpClientRequest({
+        method: "POST",
+        serverAddress: parsedUrl.hostname,
+        route: parsedUrl.pathname,
+        durationSeconds: (performance.now() - start) / 1000,
+        ...(status !== undefined ? { status } : {}),
+        ...(errorType ? { errorType } : {}),
+      });
     }
   }
 

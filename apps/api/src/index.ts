@@ -3,6 +3,7 @@ import { loadEnv } from "@komisar/config";
 import { createDb, pruneExpired } from "@komisar/db";
 import { buildApp } from "./app.js";
 import { ensureSigningKey } from "./lib/jwks.js";
+import { initOtelMetrics } from "./lib/otel.js";
 
 const env = loadEnv();
 const db = await createDb(env.DATABASE_URL, { postgresPoolMax: env.DB_POOL_MAX, postgresSchema: env.DB_SCHEMA });
@@ -10,6 +11,7 @@ await ensureSigningKey(db, env.APP_SUB_PEPPER);
 await pruneExpired(db);
 
 let draining = false;
+const otel = await initOtelMetrics({ db, isDraining: () => draining });
 const app = buildApp({ env, db, isDraining: () => draining });
 
 let janitorTask: Promise<void> | null = null;
@@ -77,6 +79,7 @@ const shutdown = async (signal: string) => {
   clearInterval(janitor);
   await closeServer();
   if (janitorTask) await janitorTask;
+  await otel.shutdown();
   await db.close();
   process.exit(0);
 };

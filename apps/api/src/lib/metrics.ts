@@ -1,6 +1,8 @@
 import type { MiddlewareHandler } from "hono";
+import { routePath } from "hono/route";
 import { tableCounts, type Db, type TableCounts } from "@komisar/db";
 import type { AppDeps } from "../app.js";
+import { recordHttpServerRequest } from "./otel.js";
 
 const requestCounts = new Map<string, number>();
 const requestDurationSum = new Map<string, number>();
@@ -38,12 +40,20 @@ export function metricsMiddleware(): MiddlewareHandler {
     const start = performance.now();
     await next();
     const durationS = (performance.now() - start) / 1000;
-    const route = normalizeRoute(c.req.path);
+    const matched = routePath(c);
+    const route =
+      matched && matched !== "/*" && matched !== "*" ? matched : normalizeRoute(c.req.path);
     const key = `${c.req.method}|${route}|${c.res.status}`;
     requestCounts.set(key, (requestCounts.get(key) ?? 0) + 1);
     const durKey = `${c.req.method}|${route}`;
     requestDurationSum.set(durKey, (requestDurationSum.get(durKey) ?? 0) + durationS);
     requestDurationCount.set(durKey, (requestDurationCount.get(durKey) ?? 0) + 1);
+    recordHttpServerRequest({
+      method: c.req.method,
+      route: matched === "/*" ? "/*" : route,
+      status: c.res.status,
+      durationSeconds: durationS,
+    });
   };
 }
 
