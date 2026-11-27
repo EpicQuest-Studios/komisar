@@ -212,7 +212,7 @@ describe("keyset-paginated user queries", () => {
       await upsertPasswordCredential(db, {
         id: randomUUID(),
         userId,
-        passwordHash: "scrypt$test-only-not-a-real-secret",
+        passwordHash: "argon2id$test-only-not-a-real-secret",
       });
 
       const page = await queryUsers(db, { q: "inventory" });

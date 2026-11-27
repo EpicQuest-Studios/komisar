@@ -35,15 +35,11 @@ function deriveKek(secret: string): Buffer {
     .digest();
 }
 
-/**
- * Envelope-encrypt a private JWK with AES-256-GCM when a KEK secret is provided.
- * If no KEK is provided, returns the plain JWK object.
- */
+/** Envelope-encrypt a private JWK with AES-256-GCM under the given KEK. */
 export function encryptPrivateJwk(
   jwk: JWK,
-  kekSecret?: string | undefined,
-): JWK | EncryptedJwkEnvelope {
-  if (!kekSecret) return jwk;
+  kekSecret: string,
+): EncryptedJwkEnvelope {
   const key = deriveKek(kekSecret);
   const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", key, iv);
@@ -59,37 +55,34 @@ export function encryptPrivateJwk(
 }
 
 /**
- * Decrypt a private JWK stored in `jwks_keys.private_jwk` (supports both
- * AES-256-GCM envelopes and legacy plaintext JWK objects transparently).
+ * Decrypt a private JWK stored in `jwks_keys.private_jwk`; the stored value
+ * must be an AES-256-GCM envelope written by encryptPrivateJwk.
  */
 export function decryptPrivateJwk(
   stored: unknown,
-  kekSecret?: string | undefined,
+  kekSecret: string,
 ): JWK {
   if (
-    stored &&
-    typeof stored === "object" &&
-    "_enc" in stored &&
-    (stored as { _enc?: unknown })._enc === "aes-256-gcm"
+    !stored ||
+    typeof stored !== "object" ||
+    !("_enc" in stored) ||
+    (stored as { _enc?: unknown })._enc !== "aes-256-gcm"
   ) {
-    if (!kekSecret) {
-      throw new Error("JWKS private key is encrypted at rest but no KEK secret is configured");
-    }
-    const env = stored as EncryptedJwkEnvelope;
-    const key = deriveKek(kekSecret);
-    const decipher = createDecipheriv(
-      "aes-256-gcm",
-      key,
-      Buffer.from(env.iv, "base64url"),
-    );
-    decipher.setAuthTag(Buffer.from(env.tag, "base64url"));
-    const pt = Buffer.concat([
-      decipher.update(Buffer.from(env.ct, "base64url")),
-      decipher.final(),
-    ]);
-    return JSON.parse(pt.toString("utf8")) as JWK;
+    throw new Error("stored JWKS private key is not an AES-256-GCM envelope");
   }
-  return stored as JWK;
+  const env = stored as EncryptedJwkEnvelope;
+  const key = deriveKek(kekSecret);
+  const decipher = createDecipheriv(
+    "aes-256-gcm",
+    key,
+    Buffer.from(env.iv, "base64url"),
+  );
+  decipher.setAuthTag(Buffer.from(env.tag, "base64url"));
+  const pt = Buffer.concat([
+    decipher.update(Buffer.from(env.ct, "base64url")),
+    decipher.final(),
+  ]);
+  return JSON.parse(pt.toString("utf8")) as JWK;
 }
 
 export async function generateEs256Key(kid: string): Promise<SigningKey> {

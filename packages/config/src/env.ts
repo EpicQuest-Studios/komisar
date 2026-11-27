@@ -124,7 +124,6 @@ export const envSchema = z
     OPERATOR_TOKEN: z.string().min(16).default(DEFAULT_OPERATOR_TOKEN),
     APP_SUB_PEPPER: z.string().min(16).default(DEFAULT_APP_SUB_PEPPER),
     JWKS_ENCRYPTION_KEY: z.string().min(16).default(DEFAULT_JWKS_ENCRYPTION_KEY),
-    JWKS_ENCRYPTION_KEY_PREVIOUS: z.string().min(16).optional(),
 
     EMAIL_PROVIDER: z.enum(["disabled", "console", "webhook"]).default("disabled"),
     EMAIL_FROM: z.string().optional(),

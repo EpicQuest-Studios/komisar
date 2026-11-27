@@ -7,7 +7,7 @@ import { initOtelMetrics } from "./lib/otel.js";
 
 const env = loadEnv();
 const db = await createDb(env.DATABASE_URL, { postgresPoolMax: env.DB_POOL_MAX, postgresSchema: env.DB_SCHEMA });
-await ensureSigningKey(db, env.JWKS_ENCRYPTION_KEY, env.JWKS_ENCRYPTION_KEY_PREVIOUS);
+await ensureSigningKey(db, env.JWKS_ENCRYPTION_KEY);
 await pruneExpired(db);
 
 let draining = false;

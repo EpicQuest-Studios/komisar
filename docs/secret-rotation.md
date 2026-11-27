@@ -1,14 +1,15 @@
 # Secret rotation and migration
 
 How to rotate every deployment secret Komisar consumes, ordered from easiest
-to most involved: the JWKS encryption key (zero-downtime), the two static API
-credentials (`OPERATOR_TOKEN`, `CLIENT_SECRET`), and the pairwise-subject
-pepper (`APP_SUB_PEPPER`), which requires a coordinated data migration.
+to most involved: the JWKS encryption key (delete-and-regenerate), the two
+static API credentials (`OPERATOR_TOKEN`, `CLIENT_SECRET`), and the
+pairwise-subject pepper (`APP_SUB_PEPPER`), which requires a coordinated data
+migration.
 
 Universal rules:
 
 - Never log `CLIENT_SECRET`, `OPERATOR_TOKEN`, `APP_SUB_PEPPER`,
-  `JWKS_ENCRYPTION_KEY`/`_PREVIOUS`, recovery codes, invite tokens,
+  `JWKS_ENCRYPTION_KEY`, recovery codes, invite tokens,
   authorization codes, email OTPs/verification tokens, or private JWKS
   material.
 - Production startup rejects the shipped development defaults and enforces
@@ -24,47 +25,45 @@ Universal rules:
 | `CLIENT_ID` + `CLIENT_SECRET` | `POST /v1/token` and the RP-credentialed `/v1/inline/*` on-behalf-of endpoints (`password/set`, `email/verify/start`) | Restart; see [below](#operator_token-and-client_secret-rotation). Changing `CLIENT_ID` itself is a [subject migration](#app_sub_pepper-migration-runbook). |
 | `OPERATOR_TOKEN` | The operator surface — `/v1/users`, `/v1/roles`, `/v1/groups`, `/v1/invites`, `/v1/audit`, `/v1/stats`, `/metrics` | Restart; [below](#operator_token-and-client_secret-rotation) |
 | `APP_SUB_PEPPER` | Pairwise `sub` derivation and `recovery_codes` HMAC digests | [Data migration runbook](#app_sub_pepper-migration-runbook) |
-| `JWKS_ENCRYPTION_KEY` | AES-256-GCM envelope encryption of the stored ES256 private JWK | [Zero-downtime re-encrypt](#jwks_encryption_key-rotation-zero-downtime) via `JWKS_ENCRYPTION_KEY_PREVIOUS` |
+| `JWKS_ENCRYPTION_KEY` | AES-256-GCM envelope encryption of the stored ES256 private JWK | [Delete-and-regenerate](#jwks_encryption_key-rotation) with a new `kid` |
 
-## JWKS_ENCRYPTION_KEY rotation (zero-downtime)
+## JWKS_ENCRYPTION_KEY rotation
 
 The ES256 keypair is generated once at first boot. The private JWK is stored
 in `jwks_keys.private_jwk` as an AES-256-GCM envelope whose key-encryption key
-is `SHA-256("komisar-jwks-kek-v1:" + JWKS_ENCRYPTION_KEY)`. Rotating
-`JWKS_ENCRYPTION_KEY` therefore re-wraps the private key — the public JWKS,
-`kid`, and every outstanding `id_token` signature are untouched, so verifiers
-see no change at all.
+is `SHA-256("komisar-jwks-kek-v1:" + JWKS_ENCRYPTION_KEY)`.
 
-`ensureSigningKey` (API boot) and `loadSigningKey` (lazy cache refill) both
-run the same rotation path inside a transaction guarded by the
-`jwksBootstrap` advisory lock, so simultaneous pod rotations converge on a
-single re-encrypted row.
+There is no in-place re-wrap: a stored envelope can only be decrypted under
+the KEK it was written with, so changing `JWKS_ENCRYPTION_KEY` while the old
+row exists makes `ensureSigningKey` fail at boot. Rotating the KEK therefore
+means discarding the wrapped key and letting the API generate a fresh ES256
+keypair under the new secret — the `kid` changes and unexpired `id_token`s
+(120 s max) minted by the old pair become unverifiable, so schedule a brief
+low-traffic window.
 
 Procedure:
 
-1. Set `JWKS_ENCRYPTION_KEY` to the new secret and
-   `JWKS_ENCRYPTION_KEY_PREVIOUS` to the retired secret.
-2. Restart the API (a rolling restart is safe — the advisory lock serializes
-   the one-time re-encryption across pods).
-3. On first key load, decryption under the new key fails, the stored envelope
-   is decrypted under `JWKS_ENCRYPTION_KEY_PREVIOUS`, and the row is
-   re-encrypted in place under the new key.
-4. Verify: `GET /readyz` is `200`, `POST /v1/token` signs tokens, and
-   `/.well-known/jwks.json` still serves the same `kid`.
-5. Remove `JWKS_ENCRYPTION_KEY_PREVIOUS` and redeploy so the retired secret
-   leaves the environment.
+1. Delete the stored key row: `DELETE FROM jwks_keys;` (the table holds one
+   active row; deleting it is safe because signing keys are regenerated on
+   demand).
+2. Set `JWKS_ENCRYPTION_KEY` to the new secret and restart the API. On boot,
+   `ensureSigningKey` generates a fresh keypair encrypted under the new KEK;
+   on PostgreSQL the `jwksBootstrap` advisory lock serializes the insert so
+   simultaneous pod boots converge on one key.
+3. Verify: `GET /readyz` is `200`, `POST /v1/token` signs tokens, and
+   `/.well-known/jwks.json` serves the new `kid`.
+4. Retire the old secret from the secret manager.
 
 Failure modes:
 
-- **`JWKS_ENCRYPTION_KEY` changed without `JWKS_ENCRYPTION_KEY_PREVIOUS`** —
-  the stored envelope is undecryptable; signing fails. Restore
-  `JWKS_ENCRYPTION_KEY_PREVIOUS=<old key>` and restart. Only if the old key is
-  unrecoverable, delete the `jwks_keys` row and restart to force generation
-  of a fresh keypair; the `kid` changes and unexpired `id_token`s (120 s max)
-  become unverifiable.
-- **Rotating the signing keypair itself** is a different operation and is not
-  covered by this mechanism; `JWKS_ENCRYPTION_KEY` only re-wraps the existing
-  key material.
+- **`JWKS_ENCRYPTION_KEY` changed with the old row still present** — the
+  stored envelope is undecryptable and boot-time `ensureSigningKey` throws.
+  Either restore the previous `JWKS_ENCRYPTION_KEY` value, or delete the
+  `jwks_keys` row and restart to force generation of a fresh keypair (the
+  `kid` changes and unexpired `id_token`s become unverifiable).
+- **The same procedure covers rotating the signing keypair itself** —
+  deleting the `jwks_keys` row always regenerates a fresh ES256 pair at the
+  next boot or first signing request.
 
 ## OPERATOR_TOKEN and CLIENT_SECRET rotation
 
@@ -130,7 +129,7 @@ Pepper-keyed persisted state:
 What survives untouched: internal `users.id` and every foreign key to it
 (`webauthn_credentials`, `password_credentials`, `user_roles`, `user_groups`,
 `email_verifications.user_id`, `auth_requests.user_id`,
-`registration_invites.consumed_by_user_id`), scrypt password hashes, JWKS
+`registration_invites.consumed_by_user_id`), password hashes, JWKS
 material, and all unkeyed SHA-256 digests — `email_verifications.token_hash`,
 `authorization_codes.code_hash`, `registration_invites.token_hash`, and
 `pow_challenges` use plain `SHA-256`, so in-flight email challenges and codes
@@ -238,14 +237,16 @@ migration:
 
 1. Purge the dead rows at cutover (`DELETE FROM recovery_codes` or consume
    them) so orphaned digests do not linger.
-2. Re-issue per user with an operator script: generate ten `pkr-…` codes,
-   insert rows with `code_hmac = hmacSha256(NEW_PEPPER, code)` keyed to the
-   internal `user_id` (not the sub), and deliver the codes through a verified
-   channel — inside the authenticated RP app after next sign-in, or over the
-   user's verified email. There is no self-service "rotate my codes"
-   endpoint today: only register/recover verify mint codes, and recovery
-   itself requires a valid code, so out-of-band re-issue is the practical
-   path.
+2. Re-issue per user. Users who can still sign in (passkey/password sign-in
+   is unaffected by the pepper flip) can self-serve through
+   `POST /v1/inline/account/recovery-codes/rotate` — bearer `id_token` with a
+   fresh `auth_time` — which consumes every stale digest and mints ten fresh
+   `pkr-…` codes under the new pepper, shown once. For bulk re-issue, an
+   operator script works too: generate ten `pkr-…` codes, insert rows with
+   `code_hmac = hmacSha256(NEW_PEPPER, code)` keyed to the internal `user_id`
+   (not the sub), and deliver the codes through a verified channel — inside
+   the authenticated RP app after next sign-in, or over the user's verified
+   email.
 3. Tell users their previous codes are dead and passkey/password sign-in is
    unaffected. Because sign-in still works, locked-out users are rare — only
    accounts whose *sole* remaining credential was a recovery code (none, by

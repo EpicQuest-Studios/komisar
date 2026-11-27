@@ -411,7 +411,11 @@ curl -X DELETE -H "authorization: Bearer $ID_TOKEN" \
   http://localhost:3000/v1/inline/account
 # → 200 { "ok": true, "erased": true } — user row, passkeys, the password
 #   credential, recovery codes, email verification rows, and RBAC assignments
-#   are removed (ON DELETE CASCADE); auth_requests keep no user link.
+#   are removed (ON DELETE CASCADE); auth_requests.user_id and
+#   registration_invites.consumed_by_user_id are set to NULL so ceremony
+#   history keeps no user link. audit_events rows are intentionally kept —
+#   see "Data retention" below — so /v1/audit pollers can observe the
+#   user.erased event after the account is gone.
 ```
 
 The three mutating endpoints require a **fresh** `auth_time` claim: the
@@ -429,9 +433,11 @@ to the operator rule: deleting the final passkey requires a password
 credential on the account, else `409 last_credential`. Recovery-code rotation
 consumes every active code and mints a fresh set of ten in one transaction
 (audit `recovery_codes.rotated`, actor `user:<sub>`); the new codes are
-returned exactly once. Self-erasure audits `user.erased` with actor
-`user:<sub>`; the bearer token cannot be reused afterwards because the user it
-resolved to is gone.
+returned exactly once. Self-erasure commits the user delete and a `user.erased`
+audit event (actor `user:<sub>`) in one transaction and, when
+`EVENT_WEBHOOK_URL`/`EVENT_WEBHOOK_SECRET` are configured, pushes a signed
+`user.erased` security event to the webhook after commit; the bearer token
+cannot be reused afterwards because the user it resolved to is gone.
 
 ### SDK
 
@@ -566,6 +572,34 @@ so two simultaneous deletes cannot both pass the guard.
 | Email challenges (`evt_…`, `prt_…`, `eml_…`) | `EMAIL_VERIFICATION_TTL_SECONDS` (default 900 s) |
 | Recovery codes | until consumed or rotated by the next enrollment/recovery |
 | PoW challenge | `POW_CHALLENGE_TTL_SECONDS` (default 300 s), single-use |
+
+### Data retention (janitor sweeps)
+
+`pruneExpired` runs at boot and on a 60-second timer — a single-winner sweep
+under a PostgreSQL advisory lock on multi-pod deployments — and applies these
+retentions:
+
+| Rows | Purged when |
+| --- | --- |
+| `authorization_codes` | consumed >24 h ago, or expired >24 h ago while unconsumed |
+| `pow_challenges` | consumed >24 h ago, or expired >24 h ago while unconsumed |
+| orphan `users` (no passkey, no password credential) | `created_at` >24 h ago |
+| `email_verifications` | consumed >7 d ago, or expired >7 d ago while unconsumed |
+| `registration_invites` | consumed >7 d ago, or expired >7 d ago while unconsumed |
+| `assertions` | `issued_at` >30 d ago |
+| `auth_requests` | `created_at` >30 d ago (pending rows past `expires_at` are first marked `expired`; expired rows are purged 24 h after expiry) |
+| `audit_events` | `created_at` >90 d ago |
+| `ratelimit_counters` (PostgreSQL only) | `expires_at` reached |
+
+**Erasure vs. audit retention.** `DELETE /v1/users/:sub` and `DELETE
+/v1/inline/account` delete the user row and cascade to credentials, recovery
+codes, email verifications, `user_roles`, and `user_groups`;
+`auth_requests.user_id` and `registration_invites.consumed_by_user_id` become
+`NULL`. `audit_events` has no user foreign key and its rows — pairwise
+`actor`/`target` subjects, `action`, `ip`, `ua`, `created_at` — are
+deliberately **not** deleted: the compliance trail and `/v1/audit` pollers
+must be able to observe `user.erased` after the account is gone. Audit rows
+age out after 90 days via the sweep above.
 
 ### Audit actions
 

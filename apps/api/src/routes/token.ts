@@ -129,16 +129,8 @@ export function tokenRoutes(deps: AppDeps) {
       return c.json(err("invalid_client", "unknown client credentials"), 401);
     }
 
-    let signingKey = await loadSigningKey(
-      deps.db,
-      deps.env.JWKS_ENCRYPTION_KEY,
-      deps.env.JWKS_ENCRYPTION_KEY_PREVIOUS,
-    );
-    signingKey ??= await ensureSigningKey(
-      deps.db,
-      deps.env.JWKS_ENCRYPTION_KEY,
-      deps.env.JWKS_ENCRYPTION_KEY_PREVIOUS,
-    );
+    let signingKey = await loadSigningKey(deps.db, deps.env.JWKS_ENCRYPTION_KEY);
+    signingKey ??= await ensureSigningKey(deps.db, deps.env.JWKS_ENCRYPTION_KEY);
 
     const prepared = await transact(deps.db, async (tx) => {
       const codeRow = await getAuthorizationCodeByHash(tx, sha256(body.code));

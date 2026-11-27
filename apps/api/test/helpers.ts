@@ -27,7 +27,7 @@ export async function createTestHarness(
     ...overrides,
   });
   const db = await createDb(env.DATABASE_URL);
-  await ensureSigningKey(db, env.JWKS_ENCRYPTION_KEY, env.JWKS_ENCRYPTION_KEY_PREVIOUS);
+  await ensureSigningKey(db, env.JWKS_ENCRYPTION_KEY);
   const app = buildApp({ env, db }, { rateLimiter: false });
   return { app, db, env };
 }

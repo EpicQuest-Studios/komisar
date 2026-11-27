@@ -10,7 +10,6 @@ import {
 } from "@komisar/contracts";
 import {
   hashPassword,
-  needsPasswordRehash,
   normalizeEmail,
   normalizeUsername,
   sha256,
@@ -32,7 +31,6 @@ import {
   insertEmailVerification,
   insertUser,
   revokePendingAuthStateForUser,
-  updatePasswordHash,
   updateUserUsername,
   upsertPasswordCredential,
   type Db,
@@ -352,10 +350,6 @@ export function passwordRoutes(deps: AppDeps) {
       return c.json(err("invalid_credentials", "invalid username, email, or password"), 401);
     }
 
-    const upgradedHash =
-      credential && needsPasswordRehash(credential.password_hash)
-        ? await hashPassword(body.password)
-        : null;
     const ctx: InlineCtx = {
       redirectUri: body.redirect_uri,
       state: body.state,
@@ -365,7 +359,6 @@ export function passwordRoutes(deps: AppDeps) {
     const result = await transact(deps.db, async (tx) => {
       const freshUser = await getUserById(tx, user.id);
       if (!freshUser || freshUser.status !== "active") abortTx("invalid_credentials");
-      if (upgradedHash) await updatePasswordHash(tx, user.id, upgradedHash);
       const grant = await insertPasswordAuthorizationGrant(tx, {
         user: freshUser,
         kind: "password_login",

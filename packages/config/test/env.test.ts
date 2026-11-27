@@ -132,23 +132,12 @@ describe("authentication foundation environment configuration", () => {
       envSchema.parse({ ...base, JWKS_ENCRYPTION_KEY: "sixteen-chars-here" })
         .JWKS_ENCRYPTION_KEY,
     ).toBe("sixteen-chars-here");
-    expect(
-      envSchema.safeParse({
-        ...prod,
-        JWKS_ENCRYPTION_KEY: "production-jwks-key-with-length",
-        JWKS_ENCRYPTION_KEY_PREVIOUS: "old-production-jwks-key!!",
-      }).success,
-    ).toBe(true);
   });
 
-  it("defaults JWKS_ENCRYPTION_KEY to the development value and PREVIOUS to unset", () => {
+  it("defaults JWKS_ENCRYPTION_KEY to the development value", () => {
     const env = envSchema.parse(base);
     expect(env.JWKS_ENCRYPTION_KEY).toBe("dev-jwks-key-change-me-32-bytes-min!!");
-    expect(env.JWKS_ENCRYPTION_KEY_PREVIOUS).toBeUndefined();
     expect(envSchema.safeParse({ ...base, JWKS_ENCRYPTION_KEY: "short" }).success).toBe(false);
-    expect(
-      envSchema.safeParse({ ...base, JWKS_ENCRYPTION_KEY_PREVIOUS: "short" }).success,
-    ).toBe(false);
   });
 
   it("defaults proof-of-work protection to disabled with all flow groups configured", () => {

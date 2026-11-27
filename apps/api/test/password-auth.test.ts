@@ -1,13 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import { createLocalJWKSet, jwtVerify, type JSONWebKeySet, type JWTPayload } from "jose";
-import { randomBytes, scryptSync } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { envSchema, type Env } from "@komisar/config";
 import {
   createDb,
-  getPasswordCredentialByUserId,
   getUserByEmail,
   getUserByUsername,
-  upsertPasswordCredential,
   type Db,
 } from "@komisar/db";
 import { buildApp } from "../src/app.js";
@@ -101,7 +99,7 @@ async function createHarness(
     ...overrides,
   });
   const db = await createDb(env.DATABASE_URL);
-  await ensureSigningKey(db, env.JWKS_ENCRYPTION_KEY, env.JWKS_ENCRYPTION_KEY_PREVIOUS);
+  await ensureSigningKey(db, env.JWKS_ENCRYPTION_KEY);
   const email = new CaptureEmailProvider();
   const app = buildApp(
     { env, db, email },
@@ -260,44 +258,6 @@ describe("username, email, and password authentication foundations", () => {
     const userRow = await getUserByUsername(h.db, "alice_01");
     expect(userRow?.username).toBe("alice_01");
     expect(userRow?.pairwise_sub).toBe(registered.claims.sub);
-  });
-
-  it("upgrades a legacy scrypt credential to argon2id in place on successful login", async () => {
-    const h = await createHarness();
-    const registration = await passwordRegister(h, { username: "legacy-scrypt" });
-    expect(registration.res.status).toBe(201);
-    const user = await getUserByUsername(h.db, "legacy-scrypt");
-    expect(user).toBeTruthy();
-
-    const salt = randomBytes(16);
-    const derived = scryptSync(PASSWORD, salt, 64, {
-      N: 16_384,
-      r: 8,
-      p: 1,
-      maxmem: 128 * 1024 * 1024,
-    });
-    const legacyHash = `$scrypt$n=16384,r=8,p=1$${salt.toString("base64url")}$${derived.toString("base64url")}`;
-    await upsertPasswordCredential(h.db, {
-      id: randomBytes(16).toString("base64url"),
-      userId: user!.id,
-      passwordHash: legacyHash,
-      algorithm: "scrypt",
-    });
-
-    const login = await passwordLogin(h, { identifier: "legacy-scrypt" });
-    expect(login.res.status).toBe(200);
-    const upgraded = await getPasswordCredentialByUserId(h.db, user!.id);
-    expect(upgraded?.password_hash).toMatch(/^\$argon2id\$v=19\$m=19456,t=2,p=1\$/);
-    expect(upgraded?.password_hash).not.toBe(legacyHash);
-    expect(upgraded?.algorithm).toBe("argon2id");
-
-    expect(
-      (await passwordLogin(h, { identifier: "legacy-scrypt", password: "wrong password" })).res
-        .status,
-    ).toBe(401);
-    expect((await passwordLogin(h, { identifier: "legacy-scrypt" })).res.status).toBe(200);
-    const settled = await getPasswordCredentialByUserId(h.db, user!.id);
-    expect(settled?.password_hash).toBe(upgraded?.password_hash);
   });
 
   it("rejects duplicate usernames and weak passwords", async () => {

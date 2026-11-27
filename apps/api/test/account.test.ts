@@ -157,11 +157,7 @@ async function mintToken(
   h: TestHarness,
   input: { sub: string; authAgeSeconds?: number },
 ): Promise<string> {
-  const key = await loadSigningKey(
-    h.db,
-    h.env.JWKS_ENCRYPTION_KEY,
-    h.env.JWKS_ENCRYPTION_KEY_PREVIOUS,
-  );
+  const key = await loadSigningKey(h.db, h.env.JWKS_ENCRYPTION_KEY);
   expect(key).toBeTruthy();
   return signAssertion(key!, {
     iss: h.env.API_ORIGIN,

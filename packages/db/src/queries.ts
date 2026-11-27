@@ -365,17 +365,12 @@ export async function listRolesForGroup(db: Db, groupId: string): Promise<string
 
 // ── password credentials ────────────────────────────────────────────────────
 
-function passwordHashAlgorithm(passwordHash: string): string {
-  return passwordHash.startsWith("$argon2id$") ? "argon2id" : "scrypt";
-}
-
 export async function upsertPasswordCredential(
   db: Db,
   input: {
     id: string;
     userId: string;
     passwordHash: string;
-    algorithm?: string;
     updatedAt?: number;
     createdAt?: number;
   },
@@ -386,7 +381,7 @@ export async function upsertPasswordCredential(
   await db.run(
     `INSERT INTO password_credentials (
        id, user_id, password_hash, algorithm, updated_at, created_at
-     ) VALUES (?, ?, ?, ?, ?, ?)
+     ) VALUES (?, ?, ?, 'argon2id', ?, ?)
      ON CONFLICT (user_id) DO UPDATE SET
        id = excluded.id,
        password_hash = excluded.password_hash,
@@ -395,27 +390,9 @@ export async function upsertPasswordCredential(
     input.id,
     input.userId,
     input.passwordHash,
-    input.algorithm ?? passwordHashAlgorithm(input.passwordHash),
     updatedAt,
     createdAt,
   );
-}
-
-export async function updatePasswordHash(
-  db: Db,
-  userId: string,
-  passwordHash: string,
-): Promise<boolean> {
-  const result = await db.run(
-    `UPDATE password_credentials
-     SET password_hash = ?, algorithm = ?, updated_at = ?
-     WHERE user_id = ?`,
-    passwordHash,
-    passwordHashAlgorithm(passwordHash),
-    now(),
-    userId,
-  );
-  return result.changes === 1;
 }
 
 export async function getPasswordCredentialByUserId(
@@ -919,14 +896,6 @@ export async function insertJwksKey(
     input.status ?? "active",
     input.createdAt ?? now(),
   );
-}
-
-export async function updateJwksKeyPrivateJwk(
-  db: Db,
-  id: string,
-  privateJwk: string,
-): Promise<void> {
-  await db.run(`UPDATE jwks_keys SET private_jwk = ? WHERE id = ?`, privateJwk, id);
 }
 
 export async function getActiveJwksKey(db: Db): Promise<JwksKeyRow | undefined> {

@@ -276,7 +276,6 @@ function createSqliteDb(databaseUrl: string): Db {
   connection.exec("PRAGMA foreign_keys = ON;");
   connection.exec("PRAGMA busy_timeout = 5000;");
   connection.exec(SQLITE_SCHEMA_DDL);
-  ensureSqliteCredentialColumns(connection);
 
   const db: SqliteDbState = {
     dialect: "sqlite",
@@ -305,30 +304,6 @@ function createSqliteDb(databaseUrl: string): Db {
   return db;
 }
 
-// Idempotent additive upgrades for databases created before a column existed.
-// CREATE TABLE IF NOT EXISTS never retrofits columns, so existing files and
-// clusters receive them here while fresh databases already have them.
-function ensureSqliteCredentialColumns(connection: DatabaseSync): void {
-  const credentialColumns = connection
-    .prepare("PRAGMA table_info(webauthn_credentials)")
-    .all() as { name: string }[];
-  if (!credentialColumns.some((column) => column.name === "last_used_at")) {
-    connection.exec("ALTER TABLE webauthn_credentials ADD COLUMN last_used_at INTEGER");
-  }
-
-  const userColumns = connection
-    .prepare("PRAGMA table_info(users)")
-    .all() as { name: string }[];
-  if (!userColumns.some((column) => column.name === "username")) {
-    connection.exec("ALTER TABLE users ADD COLUMN username TEXT");
-  }
-  connection.exec("CREATE UNIQUE INDEX IF NOT EXISTS users_username_idx ON users (username)");
-  if (!userColumns.some((column) => column.name === "pairwise_sub")) {
-    connection.exec("ALTER TABLE users ADD COLUMN pairwise_sub TEXT");
-  }
-  connection.exec("CREATE UNIQUE INDEX IF NOT EXISTS users_pairwise_sub_idx ON users (pairwise_sub)");
-}
-
 async function bootstrapPostgresSchema(sql: postgres.Sql, expectedSchema: string): Promise<void> {
   const reserved = await sql.reserve();
   let locked = false;
@@ -352,15 +327,6 @@ async function bootstrapPostgresSchema(sql: postgres.Sql, expectedSchema: string
     for (const statement of splitSqlStatements(POSTGRES_SCHEMA_DDL)) {
       await reserved.unsafe(statement);
     }
-    await reserved.unsafe(
-      "ALTER TABLE webauthn_credentials ADD COLUMN IF NOT EXISTS last_used_at BIGINT",
-    );
-    await reserved.unsafe(
-      "ALTER TABLE users ADD COLUMN IF NOT EXISTS username TEXT UNIQUE",
-    );
-    await reserved.unsafe(
-      "ALTER TABLE users ADD COLUMN IF NOT EXISTS pairwise_sub TEXT UNIQUE",
-    );
   } catch (error) {
     primaryError = error;
   } finally {

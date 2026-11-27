@@ -114,7 +114,7 @@ describe("operator-authenticated management list, audit, and stats API", () => {
     await upsertPasswordCredential(h.db, {
       id: randomUUID(),
       userId: ids[0]!,
-      passwordHash: "scrypt$api-test-not-a-real-secret",
+      passwordHash: "argon2id$api-test-not-a-real-secret",
     });
 
     const pages = [];

@@ -75,7 +75,7 @@ CREATE TABLE IF NOT EXISTS password_credentials (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
   password_hash TEXT NOT NULL,
-  algorithm TEXT NOT NULL DEFAULT 'scrypt',
+  algorithm TEXT NOT NULL DEFAULT 'argon2id',
   updated_at INTEGER NOT NULL,
   created_at INTEGER NOT NULL
 );
@@ -269,7 +269,7 @@ CREATE TABLE IF NOT EXISTS password_credentials (
   id UUID PRIMARY KEY DEFAULT uuidv7(),
   user_id UUID NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
   password_hash TEXT NOT NULL,
-  algorithm TEXT NOT NULL DEFAULT 'scrypt',
+  algorithm TEXT NOT NULL DEFAULT 'argon2id',
   updated_at BIGINT NOT NULL,
   created_at BIGINT NOT NULL
 );

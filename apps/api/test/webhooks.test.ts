@@ -159,11 +159,7 @@ async function seedUser(h: TestHarness): Promise<{ userId: string; sub: string }
 }
 
 async function freshIdToken(h: TestHarness, sub: string): Promise<string> {
-  const key = await loadSigningKey(
-    h.db,
-    h.env.JWKS_ENCRYPTION_KEY,
-    h.env.JWKS_ENCRYPTION_KEY_PREVIOUS,
-  );
+  const key = await loadSigningKey(h.db, h.env.JWKS_ENCRYPTION_KEY);
   expect(key).toBeTruthy();
   return signAssertion(key!, {
     iss: h.env.API_ORIGIN,

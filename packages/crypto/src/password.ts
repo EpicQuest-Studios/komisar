@@ -1,7 +1,6 @@
 import {
   argon2 as argon2Callback,
   randomBytes,
-  scrypt as scryptCallback,
   timingSafeEqual,
 } from "node:crypto";
 
@@ -19,41 +18,10 @@ const DUMMY_SALT_B64URL = "AAAAAAAAAAAAAAAAAAAAAA";
 const DUMMY_HASH_B64URL = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const DUMMY_HASH = `$argon2id$v=${ARGON2_VERSION}$m=${ARGON2_MEMORY},t=${ARGON2_PASSES},p=${ARGON2_PARALLELISM}$${DUMMY_SALT_B64URL}$${DUMMY_HASH_B64URL}`;
 
-interface ScryptParams {
-  n: number;
-  r: number;
-  p: number;
-}
-
 interface Argon2Params {
   memory: number;
   passes: number;
   parallelism: number;
-}
-
-function deriveScrypt(
-  password: string,
-  salt: Buffer,
-  keylen: number,
-  params: ScryptParams,
-): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    scryptCallback(
-      password,
-      salt,
-      keylen,
-      {
-        N: params.n,
-        r: params.r,
-        p: params.p,
-        maxmem: 128 * 1024 * 1024,
-      },
-      (error, derivedKey) => {
-        if (error) reject(error);
-        else resolve(derivedKey);
-      },
-    );
-  });
 }
 
 function deriveArgon2id(
@@ -79,34 +47,6 @@ function deriveArgon2id(
       },
     );
   });
-}
-
-function parsePhcScrypt(storedHash: string): {
-  params: ScryptParams;
-  salt: Buffer;
-  hash: Buffer;
-} | null {
-  const parts = storedHash.split("$");
-  if (parts.length !== 5 || parts[0] !== "" || parts[1] !== "scrypt") return null;
-  const params = new Map<string, string>();
-  for (const item of parts[2]!.split(",")) {
-    const [key, value] = item.split("=", 2);
-    if (!key || value === undefined) return null;
-    params.set(key, value);
-  }
-  const n = Number(params.get("n"));
-  const r = Number(params.get("r"));
-  const p = Number(params.get("p"));
-  if (!Number.isSafeInteger(n) || !Number.isSafeInteger(r) || !Number.isSafeInteger(p)) return null;
-  if (n < 2 || (n & (n - 1)) !== 0 || r < 1 || p < 1) return null;
-
-  const salt = Buffer.from(parts[3] ?? "", "base64url");
-  const hash = Buffer.from(parts[4] ?? "", "base64url");
-  if (salt.length === 0 || hash.length === 0) return null;
-  if (salt.toString("base64url") !== parts[3] || hash.toString("base64url") !== parts[4]) {
-    return null;
-  }
-  return { params: { n, r, p }, salt, hash };
 }
 
 function parsePhcArgon2id(storedHash: string): {
@@ -159,20 +99,9 @@ export async function hashPassword(password: string): Promise<string> {
 
 export async function verifyPassword(password: string, storedHash: string): Promise<boolean> {
   try {
-    if (storedHash.startsWith("$argon2id$")) {
-      const parsed = parsePhcArgon2id(storedHash);
-      if (!parsed) return false;
-      const derived = await deriveArgon2id(
-        password,
-        parsed.salt,
-        parsed.hash.length,
-        parsed.params,
-      );
-      return derived.length === parsed.hash.length && timingSafeEqual(derived, parsed.hash);
-    }
-    const parsed = parsePhcScrypt(storedHash);
+    const parsed = parsePhcArgon2id(storedHash);
     if (!parsed) return false;
-    const derived = await deriveScrypt(
+    const derived = await deriveArgon2id(
       password,
       parsed.salt,
       parsed.hash.length,
@@ -182,16 +111,6 @@ export async function verifyPassword(password: string, storedHash: string): Prom
   } catch {
     return false;
   }
-}
-
-export function needsPasswordRehash(storedHash: string): boolean {
-  const parsed = parsePhcArgon2id(storedHash);
-  if (!parsed) return true;
-  return (
-    parsed.params.memory < ARGON2_MEMORY ||
-    parsed.params.passes < ARGON2_PASSES ||
-    parsed.params.parallelism < ARGON2_PARALLELISM
-  );
 }
 
 export async function verifyDummyPassword(password: string): Promise<void> {

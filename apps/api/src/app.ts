@@ -74,9 +74,12 @@ event to receive \`{ code, codeVerifier, state, nonce, recoveryCodes }\` in-page
 or allow the default navigation to \`redirect_uri?code=…&state=…\`.
 
 Headless SDK exports: \`signInInline\`, \`registerInline\`, \`recoverInline\`,
-\`addCredentialInline\`, and \`consumePending\`. \`addCredentialInline\` runs the
-passkey-gated two-phase ceremony at /v1/inline/credentials/add/* so a signed-in
-user can enroll additional passkeys (phone + laptop) on the same sub.
+\`addCredentialInline\`, \`consumePending\`, plus the self-service account
+helpers \`getAccountCredentials\`, \`revokeAccountCredential\`,
+\`rotateRecoveryCodes\`, and \`deleteAccount\` (each takes \`{ apiUrl,
+idToken }\`). \`addCredentialInline\` runs the passkey-gated two-phase ceremony
+at /v1/inline/credentials/add/* so a signed-in user can enroll additional
+passkeys (phone + laptop) on the same sub.
 
 Recovery revokes all prior credentials by default (revoke_existing=true at the
 recover/options step). Users self-manage their own account with a bearer
@@ -86,10 +89,18 @@ recovery-codes/rotate (ten fresh pkr-… codes shown once), and DELETE
 /v1/inline/account for GDPR self-erasure; the mutating endpoints require a
 fresh auth_time (≤900s, else 403 reauth_required). Operator-token-authenticated
 server-to-server management
-(Authorization: Bearer <OPERATOR_TOKEN>): GET
+(Authorization: Bearer <OPERATOR_TOKEN>): GET /v1/users/:sub (descriptor:
+status, hasPassword, passkeyCount, createdAt), GET
 /v1/users/:sub/credentials (safe metadata incl. deviceName, createdAt,
 lastUsedAt), DELETE /v1/users/:sub/credentials/:credentialId (409
 last_credential protects the final sign-in method), DELETE /v1/users/:sub for erasure.
+Erasure cascades credentials, recovery codes, email verifications, and RBAC
+rows; auth_requests.user_id and registration_invites.consumed_by_user_id
+become NULL, a user.erased audit event is committed in the same transaction,
+and prior audit_events rows are intentionally retained (purged after 90 days
+by the janitor). EVENT_WEBHOOK_URL+SECRET enable signed security-event
+webhooks (X-Komisar-Signature: t=<unix>,v1=<hex HMAC-SHA256 of "<t>.<body>");
+KOMISAR_OTEL=enabled exports metrics over OTLP/HTTP.
 RBAC management uses /v1/roles, /v1/groups, and /v1/users/:sub/roles|groups.
 Groups inherit roles through /v1/groups/:name/roles/:role; user effective roles
 are the deduplicated union of direct and inherited roles. GET /v1/users/resolve
@@ -100,8 +111,9 @@ nextCursor with unchanged filters; sort fields are allowlisted and invalid
 cursors/query parameters return 400. GET /v1/users returns pairwise safe
 descriptors with hasPassword/passkeyCount but never password hashes; GET
 /v1/stats returns JSON table counts. The komisarctl CLI in apps/cli drives the
-same HTTP surface (users/roles/groups/invites/audit listing, invite mint/revoke,
-and metrics).
+same HTTP surface (users get/list/resolve/credentials/revoke-credential/
+set-password/verify-email/erase, roles/groups/invites/audit listing, invite
+mint/revoke, account self-service via id_token, and metrics).
 
 REGISTRATION_MODE=open|invite|closed gates only new-user registration; sign-in,
 recovery, and passkey-gated credential-add remain available in every mode. In

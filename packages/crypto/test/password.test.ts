@@ -1,25 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { argon2Sync, randomBytes, scryptSync } from "node:crypto";
+import { argon2Sync, randomBytes } from "node:crypto";
 import {
   hashPassword,
-  needsPasswordRehash,
   normalizeEmail,
   normalizeUsername,
   validatePasswordStrength,
   verifyDummyPassword,
   verifyPassword,
 } from "../src/index.js";
-
-function legacyScryptPhc(password: string): string {
-  const salt = randomBytes(16);
-  const derived = scryptSync(password, salt, 64, {
-    N: 16_384,
-    r: 8,
-    p: 1,
-    maxmem: 128 * 1024 * 1024,
-  });
-  return `$scrypt$n=16384,r=8,p=1$${salt.toString("base64url")}$${derived.toString("base64url")}`;
-}
 
 function argon2idPhc(password: string, params: { m: number; t: number; p: number }): string {
   const salt = randomBytes(16);
@@ -45,13 +33,6 @@ describe("password hashing primitives", () => {
     expect(await hashPassword(password)).not.toBe(hash);
   });
 
-  it("verifies legacy scrypt PHC strings", async () => {
-    const password = "correct horse battery staple";
-    const hash = legacyScryptPhc(password);
-    expect(await verifyPassword(password, hash)).toBe(true);
-    expect(await verifyPassword("wrong password", hash)).toBe(false);
-  });
-
   it("verifies argon2id hashes with non-default stored parameters", async () => {
     const password = "correct horse battery staple";
     const hash = argon2idPhc(password, { m: 1024, t: 1, p: 1 });
@@ -66,16 +47,6 @@ describe("password hashing primitives", () => {
     expect(await verifyPassword("password", "$argon2id$v=16$m=19456,t=2,p=1$AAAA$AAAA")).toBe(false);
     expect(await verifyPassword("password", "$argon2id$v=19$m=7,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAA")).toBe(false);
     expect(await verifyPassword("password", "$argon2i$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAA")).toBe(false);
-  });
-
-  it("flags stored hashes that need a rehash on successful login", async () => {
-    const password = "correct horse battery staple";
-    expect(needsPasswordRehash(await hashPassword(password))).toBe(false);
-    expect(needsPasswordRehash(legacyScryptPhc(password))).toBe(true);
-    expect(needsPasswordRehash(argon2idPhc(password, { m: 9728, t: 2, p: 1 }))).toBe(true);
-    expect(needsPasswordRehash(argon2idPhc(password, { m: 19456, t: 1, p: 1 }))).toBe(true);
-    expect(needsPasswordRehash(argon2idPhc(password, { m: 65536, t: 3, p: 4 }))).toBe(false);
-    expect(needsPasswordRehash("not-a-phc")).toBe(true);
   });
 
   it("runs dummy verification for enumeration-resistant login failures", async () => {

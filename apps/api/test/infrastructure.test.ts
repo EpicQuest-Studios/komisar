@@ -18,7 +18,6 @@ import {
   consumeEmailVerification,
   createDb,
   findActiveEmailVerificationByTokenHash,
-  getActiveJwksKey,
   getAuthRequest,
   getUserById,
   insertAuthRequest,
@@ -29,7 +28,7 @@ import {
   ping,
   pruneExpired,
 } from "@komisar/db";
-import { decryptPrivateJwk, sha256 } from "@komisar/crypto";
+import { sha256 } from "@komisar/crypto";
 import { DiscoveryDocumentSchema } from "@komisar/contracts";
 import { createMemoryRateLimiter } from "@komisar/ratelimit";
 import {
@@ -270,54 +269,17 @@ describe("JWKS signing-key encryption", () => {
   it("keeps the signing key readable when APP_SUB_PEPPER rotates", async () => {
     const db = await createDb(":memory:");
     const before = testEnv();
-    const created = await ensureSigningKey(
-      db,
-      before.JWKS_ENCRYPTION_KEY,
-      before.JWKS_ENCRYPTION_KEY_PREVIOUS,
-    );
+    const created = await ensureSigningKey(db, before.JWKS_ENCRYPTION_KEY);
     invalidateJwksCache(db);
 
     // The pepper derives pairwise subjects only; rotating it must not break
     // JWKS decryption because the KEK comes from JWKS_ENCRYPTION_KEY.
     const after = testEnv({ APP_SUB_PEPPER: "pepper-after-pepper-after!!" });
-    const loaded = await loadSigningKey(
-      db,
-      after.JWKS_ENCRYPTION_KEY,
-      after.JWKS_ENCRYPTION_KEY_PREVIOUS,
-    );
+    const loaded = await loadSigningKey(db, after.JWKS_ENCRYPTION_KEY);
     expect(loaded?.kid).toBe(created.kid);
     invalidateJwksCache(db);
-    const ensured = await ensureSigningKey(
-      db,
-      after.JWKS_ENCRYPTION_KEY,
-      after.JWKS_ENCRYPTION_KEY_PREVIOUS,
-    );
+    const ensured = await ensureSigningKey(db, after.JWKS_ENCRYPTION_KEY);
     expect(ensured.kid).toBe(created.kid);
-    await db.close();
-  });
-
-  it("re-encrypts a stored signing key via JWKS_ENCRYPTION_KEY_PREVIOUS", async () => {
-    const db = await createDb(":memory:");
-    const oldKek = "old-jwks-key-old-jwks-key!!";
-    const newKek = "new-jwks-key-new-jwks-key!!";
-    const created = await ensureSigningKey(db, oldKek);
-    invalidateJwksCache(db);
-
-    // Without the previous key, the wrong KEK cannot unwrap the stored key.
-    await expect(loadSigningKey(db, newKek)).rejects.toThrow();
-
-    const rotated = await ensureSigningKey(db, newKek, oldKek);
-    expect(rotated.kid).toBe(created.kid);
-    const row = await getActiveJwksKey(db);
-    const stored = JSON.parse(row!.private_jwk);
-    expect(() => decryptPrivateJwk(stored, oldKek)).toThrow();
-    expect(decryptPrivateJwk(stored, newKek).kid).toBe(created.kid);
-
-    // After the in-place re-encryption the retired key is no longer needed.
-    invalidateJwksCache(db);
-    expect((await loadSigningKey(db, newKek))?.kid).toBe(created.kid);
-    invalidateJwksCache(db);
-    expect((await loadSigningKey(db, newKek, oldKek))?.kid).toBe(created.kid);
     await db.close();
   });
 });

@@ -192,14 +192,28 @@ Note the two `target` shapes: account-level events carry the bare pairwise
 
 ### 5. Disabled vs. erased users
 
-Komisar's offboarding primitive is **`DELETE /v1/users/:sub`** — it erases the
-user row, credentials, recovery codes, and pending verification state, emits
-`user.erased`, and returns `404` thereafter from `resolve`, `credentials`,
-`roles`, and `groups` lookups for that sub. In your application, treat a `404`
-re-check or a `user.erased` audit event as a hard eviction: destroy the
-session and delete or anonymize local account state according to your own
-retention policy. Do not keep serving a "profile" for a sub Komisar reports
-as gone.
+Komisar's offboarding primitive is **`DELETE /v1/users/:sub`** (operator) —
+`DELETE /v1/inline/account` runs the same erasure for the signed-in user with
+`Authorization: Bearer <id_token>` and a fresh `auth_time`. In one transaction
+the user row is deleted and the schema cascades to `webauthn_credentials`,
+`password_credentials`, `recovery_codes`, `email_verifications`, `user_roles`,
+and `user_groups`; `auth_requests.user_id` and
+`registration_invites.consumed_by_user_id` are set to `NULL` so ceremony
+history keeps no user link. A `user.erased` audit event is committed in the
+same transaction (actor `operator` or `user:<sub>`) and, when
+`EVENT_WEBHOOK_URL`/`EVENT_WEBHOOK_SECRET` are configured, a signed
+`user.erased` security event is pushed to the webhook after commit.
+`audit_events` rows themselves are **not** deleted — they carry only the
+pairwise `sub`, action, actor, ip, ua, and timestamp, and keeping them is what
+lets your `/v1/audit` poller observe the erasure after the account is gone;
+they age out after 90 days (see [data retention](#data-retention-and-the-janitor)).
+
+Lookups for the erased sub return `404` thereafter from `resolve`,
+`credentials`, `roles`, and `groups`. In your application, treat a `404`
+re-check or a `user.erased` event — from either feed — as a hard eviction:
+destroy the session and delete or anonymize local account state according to
+your own retention policy. Do not keep serving a "profile" for a sub Komisar
+reports as gone.
 
 The `users.status` lifecycle column (`active` by default) gates every sign-in
 and the code exchange: non-`active` users fail with the same generic
@@ -735,6 +749,37 @@ Delivery properties to design around:
 - **Never log the secret.** `EVENT_WEBHOOK_SECRET` is a shared symmetric
   credential — rotate it like `OPERATOR_TOKEN`, and keep it out of receiver
   logs just as Komisar keeps it out of its own.
+
+## Data retention and the janitor
+
+Komisar self-cleans with `pruneExpired` — a sweep that runs at boot and on a
+60-second timer. On PostgreSQL deployments the sweep takes a `pg_try_advisory_lock`
+so only one pod prunes per pass, and it additionally reaps expired
+`ratelimit_counters` rows. Retentions:
+
+| Rows | Purged when |
+| --- | --- |
+| `authorization_codes` | consumed >24 h ago, or expired >24 h ago while unconsumed |
+| `pow_challenges` | consumed >24 h ago, or expired >24 h ago while unconsumed |
+| orphan `users` (no passkey, no password credential) | `created_at` >24 h ago |
+| `email_verifications` | consumed >7 d ago, or expired >7 d ago while unconsumed |
+| `registration_invites` | consumed >7 d ago, or expired >7 d ago while unconsumed |
+| `assertions` | `issued_at` >30 d ago |
+| `auth_requests` | `created_at` >30 d ago (pending rows past `expires_at` are first marked `expired`; expired rows are purged 24 h after expiry) |
+| `audit_events` | `created_at` >90 d ago |
+| `ratelimit_counters` (PostgreSQL only) | `expires_at` reached |
+
+Two consequences for the session machinery above:
+
+- **`/v1/audit` is a bounded window.** Events older than 90 days are gone, so
+  audit-driven eviction must run continuously — a poller that restarts after
+  days offline can only look back as far as the retained rows. The periodic
+  subject re-check (trigger b) covers anything that fell out of the window.
+- **Erasure leaves audit rows behind on purpose.** `DELETE` on a user cascades
+  credentials, recovery codes, verification rows, and RBAC assignments but
+  never touches `audit_events` (there is no user foreign key). The retained
+  `user.erased` row — and the rest of that sub's history — is the compliance
+  trail; it disappears only via the 90-day sweep, not via the delete itself.
 
 ## Related documents
 

@@ -36,6 +36,8 @@ After token verification your backend owns the session entirely: Komisar stores 
 - [Secret rotation & migration](docs/secret-rotation.md)
 - [Configuration](#configuration)
 - [HTTP surface](#http-surface)
+- [Proof-of-work abuse protection](#proof-of-work-abuse-protection)
+- [Audit retention and account erasure](#audit-retention-and-account-erasure)
 - [Email delivery and verification](#email-delivery-and-verification)
 - [Security notes](#security-notes)
 
@@ -139,8 +141,14 @@ import {
   recoverInline,
   addCredentialInline,
   consumePending,
+  getAccountCredentials,
+  revokeAccountCredential,
+  rotateRecoveryCodes,
+  deleteAccount,
 } from "http://localhost:3000/v1/elements.js";
 ```
+
+The last four helpers wrap the `/v1/inline/account/*` self-service surface (see [Credential lifecycle](#credential-lifecycle)) and take `{ apiUrl, idToken }`.
 
 A successful ceremony produces `{ code, codeVerifier, state, nonce, redirect }`. Registration/recovery also returns ten single-use `pkr-…` recovery codes exactly once. Invite-gated registration accepts the token as `inviteToken`:
 
@@ -192,7 +200,7 @@ Verify the token with `/.well-known/jwks.json`, issuer `API_ORIGIN`, audience `C
 
 Optional transaction/delegation claims: pass `action_context` at ceremony init and its base64url SHA-256 comes back as `ctx_hash` (bind a payment/action payload to the assertion); pass `actor` and it is minted as `act.sub` (RFC 8693-style delegation).
 
-`POST /v1/token` accepts JSON or form encoding, with the secret in the body or HTTP Basic auth. `DELETE /v1/users/:sub` performs operator-authenticated (`Authorization: Bearer $OPERATOR_TOKEN`) GDPR erasure.
+`POST /v1/token` accepts JSON or form encoding, with the secret in the body or HTTP Basic auth. `GET /v1/users/:sub` returns the operator-authenticated user descriptor (`status`, `hasPassword`, `passkeyCount`, `createdAt`), and `DELETE /v1/users/:sub` performs operator-authenticated (`Authorization: Bearer $OPERATOR_TOKEN`) GDPR erasure. `DELETE /v1/inline/account` is the same erasure for the signed-in user with `Authorization: Bearer <id_token>`.
 
 The `id_token` is a 120-second authentication assertion, not a session token — what your backend builds on top of it is entirely yours. [docs/architecture-and-sessions.md](docs/architecture-and-sessions.md) covers the ownership boundary and how to handle session invalidation when credentials are revoked or users are erased.
 
@@ -211,7 +219,7 @@ EMAIL_VERIFICATION_TTL_SECONDS=900
 
 `POST /v1/inline/password/register` requires a username or email plus password and honors `REGISTRATION_MODE` (including atomic invite consumption). It returns the same inline authorization-code shape as passkey ceremonies; exchange that code at `/v1/token`. Usernames are normalized lowercase and unique. Email is stored on the user only after verification, so unverified email can never sign in or silently link identities.
 
-`POST /v1/inline/password/login` resolves a username or a **verified** email. Unknown users, unverified email, inactive accounts, and wrong passwords all return generic `401 invalid_credentials`; dummy argon2id work is performed on missing credentials to reduce enumeration timing, and successful logins transparently rehash legacy `scrypt` credentials to argon2id. `POST /v1/inline/password/reset/start` always returns 202 and sends a one-time `prt_…` email token only when an active verified-email account exists; `/reset/confirm` atomically consumes it.
+`POST /v1/inline/password/login` resolves a username or a **verified** email. Unknown users, unverified email, inactive accounts, and wrong passwords all return generic `401 invalid_credentials`; dummy argon2id work is performed on missing credentials to reduce enumeration timing. `POST /v1/inline/password/reset/start` always returns 202 and sends a one-time `prt_…` email token only when an active verified-email account exists; `/reset/confirm` atomically consumes it.
 
 Passwordless email login uses the same verified-email trust boundary. `POST /v1/inline/email/login/start` accepts `{ email, redirect_uri, code_challenge, state?, nonce? }`, validates the allowlisted redirect/Origin pair, rate-limits by IP and normalized email hash, and always returns `202 { "ok": true }` for well-formed requests. A one-time `eml_…` code is dispatched only when an active user already has that **verified** email. `POST /v1/inline/email/login/confirm` consumes that code atomically and returns the usual authorization-code payload; exchange it at `/v1/token` with the same `code_verifier`. The resulting ES256 token uses `acr=urn:komisar:acr:email`, `amr=["otp"]`, and the account's unchanged pairwise `sub`.
 
@@ -299,13 +307,21 @@ komisarctl jwks
 komisarctl metrics        # raw Prometheus text; use --json to wrap it in JSON
 komisarctl stats          # authenticated /v1/stats JSON summary
 
-# Users, credentials, passwords, and GDPR erasure
+# Users, credentials, passwords, email verification, and GDPR erasure
 komisarctl users list --limit 50 --sort created_at --order desc --status active --q alice
 komisarctl users resolve alice
+komisarctl users get SUB                          # descriptor: status, hasPassword, passkeyCount, createdAt
 komisarctl users credentials alice
 komisarctl users revoke-credential alice CREDENTIAL_ID
 komisarctl users set-password alice --username alice --password "$NEW_PASSWORD"
+komisarctl users verify-email --sub SUB --email alice@example.com  # RP-credentialed /v1/inline/email/verify/start
 komisarctl users erase alice
+
+# End-user self-service — bearer id_token via --id-token or KOMISAR_ID_TOKEN
+komisarctl account credentials --id-token "$ID_TOKEN"
+komisarctl account revoke CREDENTIAL_ID --id-token "$ID_TOKEN"
+komisarctl account rotate-recovery-codes --id-token "$ID_TOKEN"
+komisarctl account delete --id-token "$ID_TOKEN"
 
 # Roles and groups
 komisarctl roles list --q billing --limit 25
@@ -332,7 +348,7 @@ komisarctl invites revoke INVITE_ID
 komisarctl audit list --action role.created --actor operator --target role:admin --from 1700000000000 --to 1700001000000 --order desc
 ```
 
-User arguments may be a pairwise sub, username, or verified email. The Go client covers the complete operator/RP-management surface: health, readiness, OIDC discovery, public JWKS, Prometheus metrics, stats, paginated users, user resolution, credential list/revoke, RP-authenticated password set, GDPR erasure, all role/group/user assignment endpoints, invites, and audit search.
+User arguments may be a pairwise sub, username, or verified email (`users get` and `users verify-email --sub` take the literal pairwise sub). The Go client covers the complete operator/RP-management surface: health, readiness, OIDC discovery, public JWKS, Prometheus metrics, stats, paginated users, user resolution and per-sub descriptors, credential list/revoke, RP-authenticated password set and email verification start, GDPR erasure, all role/group/user assignment endpoints, invites, audit search, and the `/v1/inline/account/*` self-service endpoints via `account` (bearer `id_token`).
 
 ## Credential lifecycle
 
@@ -354,6 +370,24 @@ curl -H "Authorization: Bearer $OPERATOR_TOKEN" -X DELETE \
 ```
 
 The final passkey cannot be revoked through this endpoint unless the user still has a password credential; when it is the only sign-in method the endpoint returns `409 last_credential`. Removing all sign-in methods is an erasure decision and belongs to `DELETE /v1/users/:sub`. Timestamps are epoch milliseconds.
+
+End users self-serve the same operations with `Authorization: Bearer <id_token>` — the 120-second ES256 token the RP backend minted at `/v1/token` (verified against `/.well-known/jwks.json`, `iss` = `API_ORIGIN`, `aud` = `CLIENT_ID`):
+
+```bash
+# Own-account inventory — same safe metadata plus username/email/hasPassword
+curl -H "authorization: Bearer $ID_TOKEN" \
+  http://localhost:3000/v1/inline/account/credentials
+
+# Revoke an own passkey / rotate the recovery-code set / erase the account
+curl -X DELETE -H "authorization: Bearer $ID_TOKEN" \
+  http://localhost:3000/v1/inline/account/credentials/CREDENTIAL_ID
+curl -X POST -H "authorization: Bearer $ID_TOKEN" \
+  http://localhost:3000/v1/inline/account/recovery-codes/rotate
+curl -X DELETE -H "authorization: Bearer $ID_TOKEN" \
+  http://localhost:3000/v1/inline/account
+```
+
+The mutating endpoints require a fresh `auth_time` claim (≤ 900 s, else `403 reauth_required`), and revocation honors the same `409 last_credential` guard. The SDK helpers `getAccountCredentials`, `revokeAccountCredential`, `rotateRecoveryCodes`, and `deleteAccount` wrap these calls with `{ apiUrl, idToken }`; [docs/account-management.md](docs/account-management.md) covers the full self-service surface.
 
 ## Configuration
 
@@ -386,13 +420,15 @@ See [.env.example](.env.example). Important values:
 | `OPERATOR_TOKEN` | `dev-operator-token-change-me!!` | operator bearer token for the admin/management surface; change before production (24+ chars) |
 | `APP_SUB_PEPPER` | `dev-only-change-me-32-bytes-minimum!!` | pairwise-subject pepper; change before production |
 | `JWKS_ENCRYPTION_KEY` | `dev-jwks-key-change-me-32-bytes-min!!` | JWKS private-key encryption secret; change before production |
-| `JWKS_ENCRYPTION_KEY_PREVIOUS` | unset | retired JWKS encryption key accepted once to re-encrypt the stored key under `JWKS_ENCRYPTION_KEY` |
 | `EMAIL_PROVIDER` | `disabled` | `disabled`, `console`, or `webhook` |
 | `EMAIL_FROM` | unset | optional sender identity included in provider payloads |
 | `EMAIL_WEBHOOK_URL` | unset | required when `EMAIL_PROVIDER=webhook` |
+| `EVENT_WEBHOOK_URL` | unset | optional signed security-event push target; lifecycle events (`user.erased`, `credential.revoked`, `account.recovered`, `password.reset`, role/group revocations) are POSTed as JSON; requires `EVENT_WEBHOOK_SECRET` |
+| `EVENT_WEBHOOK_SECRET` | unset | HMAC-SHA256 secret for the `X-Komisar-Signature` header (`t=<unix>,v1=<hex>` over `"<t>.<raw body>"`); 16+ chars, 24+ in production |
+| `KOMISAR_OTEL` | `disabled` | `enabled` exports metrics over OTLP/HTTP via standard `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_SERVICE_NAME` / `OTEL_RESOURCE_ATTRIBUTES` |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error` |
 
-The JWKS ES256 keypair is generated automatically on first boot. The private JWK is envelope-encrypted at rest with a key derived from `JWKS_ENCRYPTION_KEY`; public keys are served from `/.well-known/jwks.json`. To rotate the encryption key, set `JWKS_ENCRYPTION_KEY` to the new secret and `JWKS_ENCRYPTION_KEY_PREVIOUS` to the retired one — the stored key is re-encrypted on first use (serialized across pods by the bootstrap advisory lock), after which `JWKS_ENCRYPTION_KEY_PREVIOUS` can be removed. See [docs/secret-rotation.md](docs/secret-rotation.md) for the full procedure plus `OPERATOR_TOKEN`/`CLIENT_SECRET` rotation and the `APP_SUB_PEPPER` migration runbook.
+The JWKS ES256 keypair is generated automatically on first boot. The private JWK is envelope-encrypted at rest with a key derived from `JWKS_ENCRYPTION_KEY`; public keys are served from `/.well-known/jwks.json`. Changing `JWKS_ENCRYPTION_KEY` makes the stored key undecryptable — rotating it means deleting the `jwks_keys` row and restarting so a fresh keypair is generated under the new secret (the `kid` changes and unexpired `id_token`s become unverifiable). See [docs/secret-rotation.md](docs/secret-rotation.md) for the full procedure plus `OPERATOR_TOKEN`/`CLIENT_SECRET` rotation and the `APP_SUB_PEPPER` migration runbook.
 
 ## HTTP surface
 
@@ -410,10 +446,11 @@ Primary endpoints:
 - `POST /v1/invites`, `GET /v1/invites`, `DELETE /v1/invites/:inviteId`
 - `POST /v1/roles`, `GET /v1/roles`, `DELETE /v1/roles/:name`
 - `POST /v1/groups`, `GET /v1/groups`, `DELETE /v1/groups/:name`, `GET/PUT/DELETE /v1/groups/:name/roles…`
-- `GET /v1/users`, `GET /v1/audit`, `GET /v1/stats`
+- `GET /v1/users`, `GET /v1/users/:sub`, `GET /v1/audit`, `GET /v1/stats`
 - `GET/PUT/DELETE /v1/users/:sub/roles…`, `GET/PUT/DELETE /v1/users/:sub/groups…`, `GET /v1/users/resolve`
 - `GET /v1/users/:sub/credentials`, `DELETE /v1/users/:sub/credentials/:credentialId`
 - `DELETE /v1/users/:sub`
+- `GET /v1/inline/account/credentials`, `DELETE /v1/inline/account/credentials/:credentialId`, `POST /v1/inline/account/recovery-codes/rotate`, `DELETE /v1/inline/account` — end-user self-service via `Authorization: Bearer <id_token>`
 - `GET /.well-known/openid-configuration`
 - `GET /.well-known/jwks.json`
 - `GET /v1/elements.js`, `/openapi.yaml`, `/llms.txt`, `/llms-full.txt`
@@ -439,6 +476,26 @@ Verify/confirm endpoints are not gated because they require prior state that its
 
 Difficulty tuning: each additional bit doubles client cost. 16 bits is a light deterrent (~65k hashes), 18 is the balanced default, 20+ is heavy and noticeably slow on old phones.
 
+## Audit retention and account erasure
+
+`DELETE /v1/users/:sub` (operator) and `DELETE /v1/inline/account` (self-service) erase the user row in one transaction. The schema cascades the delete to `webauthn_credentials`, `password_credentials`, `recovery_codes`, `email_verifications`, `user_roles`, and `user_groups`; `auth_requests.user_id` and `registration_invites.consumed_by_user_id` are set to `NULL` (ceremony history keeps no user link), and a `user.erased` audit event is committed in the same transaction with actor `operator` or `user:<sub>`. When `EVENT_WEBHOOK_URL` + `EVENT_WEBHOOK_SECRET` are configured, a signed `user.erased` security event is also POSTed to the webhook after commit — see [docs/architecture-and-sessions.md](docs/architecture-and-sessions.md#signed-security-event-webhooks).
+
+`audit_events` rows carry only the pairwise `sub` (`actor`/`target`), `action`, `ip`, `ua`, and `created_at`, and are deliberately **not** deleted on erasure: the compliance trail and `/v1/audit` pollers must be able to observe `user.erased` after the account is gone. Audit rows age out after 90 days via the janitor.
+
+The janitor (`pruneExpired`) runs at boot and every 60 seconds — a single-winner sweep under a PostgreSQL advisory lock on multi-pod deployments — with these retentions:
+
+| Rows | Purged when |
+| --- | --- |
+| `authorization_codes` | consumed more than 24 h ago, or expired more than 24 h ago while unconsumed |
+| `pow_challenges` | consumed more than 24 h ago, or expired more than 24 h ago while unconsumed |
+| orphan `users` (no passkey and no password credential) | `created_at` older than 24 h |
+| `email_verifications` | consumed more than 7 days ago, or expired more than 7 days ago while unconsumed |
+| `registration_invites` | consumed more than 7 days ago, or expired more than 7 days ago while unconsumed |
+| `assertions` | `issued_at` older than 30 days |
+| `auth_requests` | `created_at` older than 30 days (pending rows past `expires_at` are first marked `expired`; expired rows are purged 24 h after expiry) |
+| `audit_events` | `created_at` older than 90 days |
+| `ratelimit_counters` (PostgreSQL only) | `expires_at` reached |
+
 ## Email delivery and verification
 
 `apps/api/src/lib/email.ts` defines `EmailProvider` with `sendOtp` and `sendRecoveryNotice`, plus disabled, console, and generic webhook implementations. The schema contains `email_verifications`, and users carry optional `email` / `email_verified_at` fields. With `EMAIL_AUTH_ENABLED=true`, verification, reset, and passwordless-login challenges are one-time, hashed at rest, purpose-scoped (`verify_email`, `password_reset`, `email_login`), and delivered through the configured provider. The console provider emits redacted delivery events for local adapter testing and never discloses OTPs or tokens; the webhook provider posts the complete delivery payload to your trusted endpoint. Unverified email is never used for identity linking, password login, or email OTP login; verified-email ownership conflicts return 409.
@@ -450,5 +507,5 @@ Difficulty tuning: each additional bit doubles client cost. 16 bits is a light d
 - `ALLOWED_ORIGINS` is exact-origin matching. Browser `Origin` must match the `redirect_uri` origin.
 - PKCE S256 is mandatory; authorization codes are single-use and expire quickly.
 - Inline ceremony completion requires the opaque `bindToken` returned by the options call.
-- Rotate `APP_SUB_PEPPER` only with a migration plan: it changes pairwise subjects. Rotate `JWKS_ENCRYPTION_KEY` by setting `JWKS_ENCRYPTION_KEY_PREVIOUS` to the retired key; without it, existing private JWKS keys become undecryptable. [docs/secret-rotation.md](docs/secret-rotation.md) has the step-by-step procedures.
+- Rotate `APP_SUB_PEPPER` only with a migration plan: it changes pairwise subjects. Changing `JWKS_ENCRYPTION_KEY` makes the stored private JWKS key undecryptable; rotating it requires regenerating the signing keypair. [docs/secret-rotation.md](docs/secret-rotation.md) has the step-by-step procedures.
 - The service is single-tenant by design. Use one deployment per relying-party application: SQLite for a single pod, PostgreSQL when scaling horizontally across multiple pods.
