@@ -9,7 +9,7 @@
 - **Scales with you.** One SQLite file for a single node, or stateless replicas on shared PostgreSQL 18 (`postgres://`, `DB_POOL_MAX`, advisory-lock JWKS/janitor coordination, shared rate-limit counters). Same API, same schema semantics, both backends.
 - **Apache-2.0.** No usage limits, no hosted control plane, no proprietary tiers.
 
-Komisar is a **headless backend authentication service** for one relying-party client (`CLIENT_ID`/`CLIENT_SECRET`) and one operator credential (`OPERATOR_TOKEN`) per deployment: passkeys and zero-PII accounts work out of the box, while `PASSWORD_AUTH_ENABLED` and `EMAIL_AUTH_ENABLED` opt into full username, email, password, and passwordless email OTP workflows alongside passkeys.
+Komisar is a **headless backend authentication service** for one relying-party client (`CLIENT_ID`/`CLIENT_SECRET`) and one operator credential (`OPERATOR_TOKEN`) per deployment: passkeys and zero-profile-PII accounts work out of the box — a passkey-only account requires no email, username, or other identifying profile data — while `PASSWORD_AUTH_ENABLED` and `EMAIL_AUTH_ENABLED` opt into full username, email, password, and passwordless email OTP workflows alongside passkeys. The deliberate exception is the security audit trail: `audit_events` rows retain the client IP address, User-Agent, pairwise `sub`, actor, and action for 90 days (and are not deleted on account erasure) for security auditing and compliance — see [Audit retention and account erasure](#audit-retention-and-account-erasure).
 
 ## Protocol positioning
 
@@ -228,7 +228,7 @@ Combined accounts are supported in both directions:
 - passkey-first users call `POST /v1/inline/password/set` with a recent bearer `id_token` or RP client credentials plus `sub`, optionally setting a username;
 - password-first users call `/v1/inline/credentials/add/options` with `Authorization: Bearer <id_token>` (or pass `idToken` to `addCredentialInline`), then verify the new WebAuthn attestation at `/verify` without first asserting a passkey.
 
-All sign-in methods resolve to the same pairwise `sub`; token `acr`/`amr` still distinguish which method was used. The RP credential-delete endpoint permits deleting the final passkey only when a password credential remains; otherwise it still returns `409 last_credential`.
+All sign-in methods resolve to the same pairwise `sub`; token `acr`/`amr` still distinguish which method was used. The RP credential-delete endpoint permits deleting the final passkey only when another sign-in method remains — a password credential, or a verified email when `EMAIL_AUTH_ENABLED=true`; otherwise it still returns `409 last_credential`.
 
 ## Registration modes and invites
 
@@ -369,7 +369,7 @@ curl -H "Authorization: Bearer $OPERATOR_TOKEN" -X DELETE \
 # → { "ok": true, "remainingCredentials": 1 }
 ```
 
-The final passkey cannot be revoked through this endpoint unless the user still has a password credential; when it is the only sign-in method the endpoint returns `409 last_credential`. Removing all sign-in methods is an erasure decision and belongs to `DELETE /v1/users/:sub`. Timestamps are epoch milliseconds.
+The final passkey cannot be revoked through this endpoint unless another sign-in method remains — a password credential, or a verified email that can still receive OTP codes when `EMAIL_AUTH_ENABLED=true`; when the passkey is the only sign-in method the endpoint returns `409 last_credential`. Removing all sign-in methods is an erasure decision and belongs to `DELETE /v1/users/:sub`. Timestamps are epoch milliseconds.
 
 End users self-serve the same operations with `Authorization: Bearer <id_token>` — the 120-second ES256 token the RP backend minted at `/v1/token` (verified against `/.well-known/jwks.json`, `iss` = `API_ORIGIN`, `aud` = `CLIENT_ID`):
 
@@ -420,10 +420,10 @@ See [.env.example](.env.example). Important values:
 | `OPERATOR_TOKEN` | `dev-operator-token-change-me!!` | operator bearer token for the admin/management surface; change before production (24+ chars) |
 | `APP_SUB_PEPPER` | `dev-only-change-me-32-bytes-minimum!!` | pairwise-subject pepper; change before production |
 | `JWKS_ENCRYPTION_KEY` | `dev-jwks-key-change-me-32-bytes-min!!` | JWKS private-key encryption secret; change before production |
-| `EMAIL_PROVIDER` | `disabled` | `disabled`, `console`, or `webhook` |
+| `EMAIL_PROVIDER` | `disabled` | `disabled`, `console`, or `webhook`; production requires `webhook` when `EMAIL_AUTH_ENABLED=true` (console redacts OTPs/tokens) |
 | `EMAIL_FROM` | unset | optional sender identity included in provider payloads |
-| `EMAIL_WEBHOOK_URL` | unset | required when `EMAIL_PROVIDER=webhook` |
-| `EVENT_WEBHOOK_URL` | unset | optional signed security-event push target; lifecycle events (`user.erased`, `credential.revoked`, `account.recovered`, `password.reset`, role/group revocations) are POSTed as JSON; requires `EVENT_WEBHOOK_SECRET` |
+| `EMAIL_WEBHOOK_URL` | unset | required when `EMAIL_PROVIDER=webhook`; must use https in production (http allowed elsewhere, e.g. localhost) |
+| `EVENT_WEBHOOK_URL` | unset | optional signed security-event push target; lifecycle events (`user.erased`, `credential.revoked`, `account.recovered`, `password.reset`, role/group revocations) are POSTed as JSON; requires `EVENT_WEBHOOK_SECRET` and, in production, an https URL |
 | `EVENT_WEBHOOK_SECRET` | unset | HMAC-SHA256 secret for the `X-Komisar-Signature` header (`t=<unix>,v1=<hex>` over `"<t>.<raw body>"`); 16+ chars, 24+ in production |
 | `KOMISAR_OTEL` | `disabled` | `enabled` exports metrics over OTLP/HTTP via standard `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_SERVICE_NAME` / `OTEL_RESOURCE_ATTRIBUTES` |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error` |
@@ -480,7 +480,7 @@ Difficulty tuning: each additional bit doubles client cost. 16 bits is a light d
 
 `DELETE /v1/users/:sub` (operator) and `DELETE /v1/inline/account` (self-service) erase the user row in one transaction. The schema cascades the delete to `webauthn_credentials`, `password_credentials`, `recovery_codes`, `email_verifications`, `user_roles`, and `user_groups`; `auth_requests.user_id` and `registration_invites.consumed_by_user_id` are set to `NULL` (ceremony history keeps no user link), and a `user.erased` audit event is committed in the same transaction with actor `operator` or `user:<sub>`. When `EVENT_WEBHOOK_URL` + `EVENT_WEBHOOK_SECRET` are configured, a signed `user.erased` security event is also POSTed to the webhook after commit — see [docs/architecture-and-sessions.md](docs/architecture-and-sessions.md#signed-security-event-webhooks).
 
-`audit_events` rows carry only the pairwise `sub` (`actor`/`target`), `action`, `ip`, `ua`, and `created_at`, and are deliberately **not** deleted on erasure: the compliance trail and `/v1/audit` pollers must be able to observe `user.erased` after the account is gone. Audit rows age out after 90 days via the janitor.
+`audit_events` rows carry the pairwise `sub` (`actor`/`target`), `action`, client IP address (`ip`), User-Agent (`ua`), and `created_at`, and are deliberately **not** deleted on erasure: they are retained for 90 days for security auditing and compliance, so the compliance trail and `/v1/audit` pollers can observe `user.erased` after the account is gone. Audit rows age out after 90 days via the janitor.
 
 The janitor (`pruneExpired`) runs at boot and every 60 seconds — a single-winner sweep under a PostgreSQL advisory lock on multi-pod deployments — with these retentions:
 

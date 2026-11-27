@@ -275,7 +275,9 @@ export function tokenRoutes(deps: AppDeps) {
   });
 
   // Revoke one credential. The last passkey can be deleted only when the user
-  // still has a password credential; otherwise erasure belongs to DELETE /v1/users/:sub.
+  // still has another sign-in method — a password credential, or a verified
+  // email when EMAIL_AUTH_ENABLED enables email OTP login; otherwise erasure
+  // belongs to DELETE /v1/users/:sub.
   app.delete("/v1/users/:sub/credentials/:credentialId", async (c) => {
     const sub = c.req.param("sub");
     const credentialId = c.req.param("credentialId");
@@ -296,7 +298,11 @@ export function tokenRoutes(deps: AppDeps) {
       if (!target) abortTx("not_found");
       if (credentials.length <= 1) {
         const password = await getPasswordCredentialByUserId(tx, user.id);
-        if (!password) abortTx("last_credential");
+        const emailOtpSignIn =
+          deps.env.EMAIL_AUTH_ENABLED &&
+          user.email !== null &&
+          user.email_verified_at !== null;
+        if (!password && !emailOtpSignIn) abortTx("last_credential");
       }
       if (!(await deleteCredentialForUser(tx, user.id, credentialId))) {
         abortTx("not_found");

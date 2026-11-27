@@ -588,6 +588,30 @@ describe("single-tenant SQLite passkey authentication e2e", () => {
     expect(((await last.json()) as { error: { code: string } }).error.code).toBe("last_credential");
   });
 
+  it("lets the operator revoke the last passkey only when another sign-in method remains", async () => {
+    const h = await createTestHarness({ EMAIL_AUTH_ENABLED: true });
+    const registration = await registerPasskey(h);
+    const claims = await exchangeAndVerify(h, registration.code, registration.verifier);
+    const [user] = await listUsers(h.db);
+    const path = `http://test.local/v1/users/${claims.sub}/credentials/${registration.credentialId}`;
+    const init = { method: "DELETE", headers: { authorization: operatorAuth(h) } };
+
+    // Unverified email is not a sign-in method — the guard still applies.
+    await updateUserEmail(h.db, user!.id, "person@example.com", null);
+    const unverified = await h.app.request(path, init);
+    expect(unverified.status).toBe(409);
+    expect(((await unverified.json()) as { error: { code: string } }).error.code).toBe(
+      "last_credential",
+    );
+
+    // A verified email enables email OTP sign-in, so the last passkey can go.
+    await updateUserEmail(h.db, user!.id, "person@example.com", Date.now());
+    const revoked = await h.app.request(path, init);
+    expect(revoked.status).toBe(200);
+    expect(((await revoked.json()) as { remainingCredentials: number }).remainingCredentials).toBe(0);
+    expect(await listCredentialsForUser(h.db, user!.id)).toHaveLength(0);
+  });
+
   it("recovery revokes prior credentials by default and honors revoke_existing=false", async () => {
     const h = await createTestHarness();
     const registration = await registerPasskey(h);

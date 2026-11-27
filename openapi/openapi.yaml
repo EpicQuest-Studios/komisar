@@ -232,7 +232,9 @@ paths:
         stale tokens fail with 403 reauth_required — complete a fresh sign-in
         and retry. Only credentials belonging to the token's subject are
         revocable. When the target is the final passkey, revocation is allowed
-        only if the user still has a password credential; otherwise the
+        only if the user still has another sign-in method: a password
+        credential, or — when EMAIL_AUTH_ENABLED is on — a verified email
+        address that can still receive sign-in OTP codes. Otherwise the
         endpoint returns 409 last_credential and full erasure remains
         DELETE /v1/inline/account.
       security: [{ bearerIdToken: [] }]
@@ -1109,9 +1111,11 @@ paths:
       summary: revoke one passkey credential — server side only
       description: >
         Removes the passkey so it can no longer authenticate. When this is the
-        final passkey, revocation is allowed only if the user still has a
-        password credential; otherwise the endpoint returns 409 last_credential
-        and full erasure remains DELETE /v1/users/{sub}.
+        final passkey, revocation is allowed only if the user still has another
+        sign-in method: a password credential, or — when EMAIL_AUTH_ENABLED is
+        on — a verified email address that can still receive sign-in OTP codes.
+        Otherwise the endpoint returns 409 last_credential and full erasure
+        remains DELETE /v1/users/{sub}.
       security: [{ operatorBearerAuth: [] }]
       parameters:
         - { name: sub, in: path, required: true, schema: { type: string } }

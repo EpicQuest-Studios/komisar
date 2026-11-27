@@ -84,6 +84,14 @@ for *enrollment* authorization — `/v1/inline/credentials/add/options` and
 | pending `auth_requests`, one-time `authorization_codes` | its own authorization/cache state |
 | issued `jti`s (assertions), JWKS keys, audit events | invalidation lists, `auth_time` policy |
 
+The account itself is minimal-PII by default: a passkey-only account is
+zero-profile-PII — no email, username, or other identifying data is required
+(username and email exist only when `PASSWORD_AUTH_ENABLED` /
+`EMAIL_AUTH_ENABLED` flows are used). The durable exception is `audit_events`,
+which retains the client IP address, User-Agent, pairwise `sub`, actor, and
+action for 90 days — including after account erasure — for security auditing
+and compliance.
+
 ## Why revocation in Komisar does not invalidate existing sessions
 
 Because Komisar holds no application sessions, there is nothing on the
@@ -203,10 +211,11 @@ history keeps no user link. A `user.erased` audit event is committed in the
 same transaction (actor `operator` or `user:<sub>`) and, when
 `EVENT_WEBHOOK_URL`/`EVENT_WEBHOOK_SECRET` are configured, a signed
 `user.erased` security event is pushed to the webhook after commit.
-`audit_events` rows themselves are **not** deleted — they carry only the
-pairwise `sub`, action, actor, ip, ua, and timestamp, and keeping them is what
-lets your `/v1/audit` poller observe the erasure after the account is gone;
-they age out after 90 days (see [data retention](#data-retention-and-the-janitor)).
+`audit_events` rows themselves are **not** deleted — they carry the pairwise
+`sub`, action, actor, client IP address, User-Agent, and timestamp, and
+keeping them is what lets your `/v1/audit` poller observe the erasure after
+the account is gone; they age out after 90 days (see
+[data retention](#data-retention-and-the-janitor)).
 
 Lookups for the erased sub return `404` thereafter from `resolve`,
 `credentials`, `roles`, and `groups`. In your application, treat a `404`
@@ -777,9 +786,11 @@ Two consequences for the session machinery above:
   subject re-check (trigger b) covers anything that fell out of the window.
 - **Erasure leaves audit rows behind on purpose.** `DELETE` on a user cascades
   credentials, recovery codes, verification rows, and RBAC assignments but
-  never touches `audit_events` (there is no user foreign key). The retained
-  `user.erased` row — and the rest of that sub's history — is the compliance
-  trail; it disappears only via the 90-day sweep, not via the delete itself.
+  never touches `audit_events` (there is no user foreign key). Those rows
+  retain the client IP address, User-Agent, pairwise `sub` (actor/target),
+  and action for 90 days for security auditing and compliance — the retained
+  `user.erased` row and the rest of that sub's history are the compliance
+  trail; they disappear only via the 90-day sweep, not via the delete itself.
 
 ## Related documents
 

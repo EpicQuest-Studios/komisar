@@ -158,6 +158,74 @@ describe("configuration and origin allowlist", () => {
     });
     expect(missingWebhook.success).toBe(false);
   });
+
+  it("enforces production email provider and webhook URL scheme rules", () => {
+    const prod = {
+      NODE_ENV: "production",
+      CLIENT_SECRET: "prod-secret-with-enough-length",
+      OPERATOR_TOKEN: "prod-operator-token-enough!",
+      APP_SUB_PEPPER: "prod-pepper-with-enough-length",
+      JWKS_ENCRYPTION_KEY: "prod-jwks-key-with-enough-length",
+    };
+    // EMAIL_AUTH_ENABLED in production accepts only the webhook provider:
+    // disabled delivers nothing and console redacts OTPs/tokens.
+    for (const provider of ["disabled", "console"]) {
+      const parsed = envSchema.safeParse({
+        ...prod,
+        EMAIL_AUTH_ENABLED: "true",
+        EMAIL_PROVIDER: provider,
+      });
+      expect(parsed.success).toBe(false);
+      if (!parsed.success) {
+        const paths = parsed.error.issues.map((issue) => issue.path.join("."));
+        expect(paths).toContain("EMAIL_PROVIDER");
+      }
+    }
+    expect(
+      envSchema.safeParse({
+        ...prod,
+        EMAIL_AUTH_ENABLED: "true",
+        EMAIL_PROVIDER: "webhook",
+        EMAIL_WEBHOOK_URL: "https://mailer.example.com/hook",
+      }).success,
+    ).toBe(true);
+    // The same providers stay legal outside production.
+    for (const provider of ["disabled", "console"]) {
+      expect(
+        envSchema.safeParse({
+          NODE_ENV: "test",
+          EMAIL_AUTH_ENABLED: "true",
+          EMAIL_PROVIDER: provider,
+        }).success,
+      ).toBe(true);
+    }
+
+    // Webhook endpoints must be https in production — including loopback —
+    // while non-production may use plain http for localhost testing.
+    for (const [key, extra] of [
+      ["EMAIL_WEBHOOK_URL", { EMAIL_PROVIDER: "webhook" }],
+      ["EVENT_WEBHOOK_URL", { EVENT_WEBHOOK_SECRET: "prod-webhook-secret-enough" }],
+    ] as const) {
+      for (const url of ["http://hooks.internal.example/hook", "http://localhost:9000/hook"]) {
+        const parsed = envSchema.safeParse({ ...prod, ...extra, [key]: url });
+        expect(parsed.success).toBe(false);
+        if (!parsed.success) {
+          const paths = parsed.error.issues.map((issue) => issue.path.join("."));
+          expect(paths).toContain(key);
+        }
+      }
+      expect(
+        envSchema.safeParse({ ...prod, ...extra, [key]: "https://ops.example.com/hook" }).success,
+      ).toBe(true);
+      expect(
+        envSchema.safeParse({
+          NODE_ENV: "test",
+          ...extra,
+          [key]: "http://127.0.0.1:9000/hook",
+        }).success,
+      ).toBe(true);
+    }
+  });
 });
 
 describe("SQLite zero-config database and janitor", () => {

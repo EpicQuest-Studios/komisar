@@ -429,8 +429,9 @@ a valid token.
 
 Revocation is scoped to the token's own `sub` — a `credentialId` belonging to
 another user returns `404 not_found`. The last-credential guard is identical
-to the operator rule: deleting the final passkey requires a password
-credential on the account, else `409 last_credential`. Recovery-code rotation
+to the operator rule: deleting the final passkey requires another remaining
+sign-in method — a password credential, or a verified email when
+`EMAIL_AUTH_ENABLED=true` — else `409 last_credential`. Recovery-code rotation
 consumes every active code and mints a fresh set of ten in one transaction
 (audit `recovery_codes.rotated`, actor `user:<sub>`); the new codes are
 returned exactly once. Self-erasure commits the user delete and a `user.erased`
@@ -495,8 +496,9 @@ behalf:
    responsibility.)
 3. **Map `409 last_credential` to UX.** When the passkey being revoked is the
    account's last sign-in method, the API refuses. Offer the user two paths:
-   add another credential first (a new passkey, or a password via
-   `/v1/inline/password/set`), or delete the account entirely via `DELETE
+   add another credential first (a new passkey, a password via
+   `/v1/inline/password/set`, or — with `EMAIL_AUTH_ENABLED=true` — a verified
+   email for OTP sign-in), or delete the account entirely via `DELETE
    /v1/users/:sub` — removal of all sign-in methods is an erasure decision.
 4. **Confirm erasure explicitly.** `DELETE /v1/users/:sub` is irreversible;
    require the fresh-id_token step-up plus an explicit user confirmation, and
@@ -537,8 +539,11 @@ app.delete("/account/passkeys/:credentialId", requireSession, async (req, res) =
 Both `DELETE /v1/users/:sub/credentials/:credentialId` (operator) and `DELETE
 /v1/inline/account/credentials/:credentialId` (self-service) refuse to remove
 the account's final sign-in method: when the target is the **last passkey**,
-the delete is allowed only if the user still has a password credential
-(passwords are a sign-in method but are not listed under `credentials`).
+the delete is allowed only if another sign-in method remains — a password
+credential (passwords are a sign-in method but are not listed under
+`credentials`), or, when `EMAIL_AUTH_ENABLED=true`, a **verified** email
+address that can still receive passwordless sign-in OTP codes. An unverified
+email, or any email when `EMAIL_AUTH_ENABLED=false`, does not count.
 Otherwise the response is `409 last_credential` and the correct next step is
 either enrolling a replacement credential first or full erasure via `DELETE
 /v1/users/:sub` / `DELETE /v1/inline/account`. Concurrent revocations are
@@ -591,15 +596,18 @@ retentions:
 | `audit_events` | `created_at` >90 d ago |
 | `ratelimit_counters` (PostgreSQL only) | `expires_at` reached |
 
-**Erasure vs. audit retention.** `DELETE /v1/users/:sub` and `DELETE
+**Erasure vs. audit retention.** Accounts are minimal-PII by default — a
+passkey-only account is zero-profile-PII: no email, username, or other
+identifying profile data is required. `DELETE /v1/users/:sub` and `DELETE
 /v1/inline/account` delete the user row and cascade to credentials, recovery
 codes, email verifications, `user_roles`, and `user_groups`;
 `auth_requests.user_id` and `registration_invites.consumed_by_user_id` become
 `NULL`. `audit_events` has no user foreign key and its rows — pairwise
-`actor`/`target` subjects, `action`, `ip`, `ua`, `created_at` — are
-deliberately **not** deleted: the compliance trail and `/v1/audit` pollers
-must be able to observe `user.erased` after the account is gone. Audit rows
-age out after 90 days via the sweep above.
+`actor`/`target` subjects, `action`, client IP address (`ip`), User-Agent
+(`ua`), `created_at` — are deliberately **not** deleted on erasure: they are
+retained for 90 days for security auditing and compliance, so the compliance
+trail and `/v1/audit` pollers can observe `user.erased` after the account is
+gone. Audit rows age out after 90 days via the sweep above.
 
 ### Audit actions
 

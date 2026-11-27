@@ -208,12 +208,29 @@ export const envSchema = z
     }
 
     if (val.NODE_ENV === "production") {
-      if (val.EMAIL_AUTH_ENABLED && val.EMAIL_PROVIDER === "disabled") {
+      if (val.EMAIL_AUTH_ENABLED && val.EMAIL_PROVIDER !== "webhook") {
         ctx.addIssue({
           code: "custom",
           path: ["EMAIL_PROVIDER"],
-          message: "EMAIL_PROVIDER must not be disabled when EMAIL_AUTH_ENABLED=true in production",
+          message:
+            "EMAIL_PROVIDER must be webhook when EMAIL_AUTH_ENABLED=true in production (disabled delivers nothing and console redacts OTPs/tokens)",
         });
+      }
+      for (const [path, value] of [
+        ["EMAIL_WEBHOOK_URL", val.EMAIL_WEBHOOK_URL],
+        ["EVENT_WEBHOOK_URL", val.EVENT_WEBHOOK_URL],
+      ] as const) {
+        try {
+          if (value !== undefined && new URL(value).protocol !== "https:") {
+            ctx.addIssue({
+              code: "custom",
+              path: [path],
+              message: `${path} must use https in production`,
+            });
+          }
+        } catch {
+          // Unparseable URLs are already rejected by the z.url() schema check.
+        }
       }
       if (val.CLIENT_SECRET === DEFAULT_CLIENT_SECRET || val.CLIENT_SECRET.length < 16) {
         ctx.addIssue({

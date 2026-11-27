@@ -48,16 +48,45 @@ describe("authentication foundation environment configuration", () => {
     expect(envSchema.safeParse({ ...base, EMAIL_VERIFICATION_TTL_SECONDS: 86400 }).success).toBe(true);
   });
 
-  it("rejects email auth with a disabled provider in production but allows it in development", () => {
-    const production = envSchema.safeParse({
+  it("requires EMAIL_PROVIDER=webhook for email auth in production but allows other providers elsewhere", () => {
+    const prod = {
       ...base,
       NODE_ENV: "production",
       CLIENT_SECRET: "production-client-secret",
       APP_SUB_PEPPER: "production-pepper-production-pepper",
+      OPERATOR_TOKEN: "production-operator-token!!",
+      JWKS_ENCRYPTION_KEY: "production-jwks-key-with-length",
       EMAIL_AUTH_ENABLED: "true",
-      EMAIL_PROVIDER: "disabled",
-    });
-    expect(production.success).toBe(false);
+    };
+    // Both non-delivering providers are rejected in production.
+    for (const provider of ["disabled", "console"]) {
+      const parsed = envSchema.safeParse({ ...prod, EMAIL_PROVIDER: provider });
+      expect(parsed.success).toBe(false);
+      if (!parsed.success) {
+        const paths = parsed.error.issues.map((issue) => issue.path.join("."));
+        expect(paths).toContain("EMAIL_PROVIDER");
+      }
+    }
+    // The webhook provider satisfies the rule (with its required URL).
+    expect(
+      envSchema.safeParse({
+        ...prod,
+        EMAIL_PROVIDER: "webhook",
+        EMAIL_WEBHOOK_URL: "https://mailer.example.com/hook",
+      }).success,
+    ).toBe(true);
+    // Outside production any provider is accepted.
+    for (const provider of ["disabled", "console", "webhook"]) {
+      const parsed = envSchema.safeParse({
+        ...base,
+        EMAIL_AUTH_ENABLED: "true",
+        EMAIL_PROVIDER: provider,
+        ...(provider === "webhook"
+          ? { EMAIL_WEBHOOK_URL: "https://mailer.example.com/hook" }
+          : {}),
+      });
+      expect(parsed.success).toBe(true);
+    }
     expect(envSchema.parse({
       ...base,
       EMAIL_AUTH_ENABLED: "true",
@@ -71,6 +100,51 @@ describe("authentication foundation environment configuration", () => {
       APP_SUB_PEPPER: "short-pepper-16c",
     });
     expect(shortProdSecrets.success).toBe(false);
+  });
+
+  it("requires webhook URLs to use https in production and tolerates http elsewhere", () => {
+    const prod = {
+      ...base,
+      NODE_ENV: "production",
+      CLIENT_SECRET: "production-client-secret",
+      APP_SUB_PEPPER: "production-pepper-production-pepper",
+      OPERATOR_TOKEN: "production-operator-token!!",
+      JWKS_ENCRYPTION_KEY: "production-jwks-key-with-length",
+    };
+    for (const [key, extra] of [
+      ["EMAIL_WEBHOOK_URL", { EMAIL_PROVIDER: "webhook" }],
+      ["EVENT_WEBHOOK_URL", { EVENT_WEBHOOK_SECRET: "production-webhook-secret!" }],
+    ] as const) {
+      const insecure = envSchema.safeParse({
+        ...prod,
+        ...extra,
+        [key]: "http://hooks.internal.example/hook",
+      });
+      expect(insecure.success).toBe(false);
+      if (!insecure.success) {
+        const paths = insecure.error.issues.map((issue) => issue.path.join("."));
+        expect(paths).toContain(key);
+      }
+      // Even loopback http is rejected once NODE_ENV=production.
+      const loopback = envSchema.safeParse({
+        ...prod,
+        ...extra,
+        [key]: "http://localhost:8080/hook",
+      });
+      expect(loopback.success).toBe(false);
+      const secure = envSchema.safeParse({
+        ...prod,
+        ...extra,
+        [key]: "https://ops.example.com/hook",
+      });
+      expect(secure.success).toBe(true);
+      // Non-production deployments may use plain http, e.g. localhost testing.
+      for (const url of ["http://localhost:8080/hook", "http://127.0.0.1:4318/hook"]) {
+        expect(
+          envSchema.safeParse({ ...base, ...extra, [key]: url }).success,
+        ).toBe(true);
+      }
+    }
   });
 
   it("rejects default and short OPERATOR_TOKEN in production", () => {

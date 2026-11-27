@@ -89,7 +89,9 @@ export function accountRoutes(deps: AppDeps) {
   });
 
   // Revoke one of the user's own passkeys. The last sign-in method is
-  // protected: erasing it is an account-deletion decision (DELETE
+  // protected: a password credential — or, when EMAIL_AUTH_ENABLED is on, a
+  // verified email that can still receive sign-in OTPs — must remain;
+  // otherwise erasing it is an account-deletion decision (DELETE
   // /v1/inline/account), not a credential-revocation one.
   app.delete("/v1/inline/account/credentials/:credentialId", async (c) => {
     const auth = await requireAccountUser(deps, c);
@@ -109,7 +111,11 @@ export function accountRoutes(deps: AppDeps) {
       if (!target) abortTx("not_found");
       if (credentials.length <= 1) {
         const password = await getPasswordCredentialByUserId(tx, auth.user.id);
-        if (!password) abortTx("last_credential");
+        const emailOtpSignIn =
+          deps.env.EMAIL_AUTH_ENABLED &&
+          auth.user.email !== null &&
+          auth.user.email_verified_at !== null;
+        if (!password && !emailOtpSignIn) abortTx("last_credential");
       }
       if (!(await deleteCredentialForUser(tx, auth.user.id, credentialId))) {
         abortTx("not_found");

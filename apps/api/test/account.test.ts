@@ -9,6 +9,7 @@ import {
   insertRole,
   listCredentialsForUser,
   listUsers,
+  updateUserEmail,
   upsertPasswordCredential,
 } from "@komisar/db";
 import { hashPassword, sha256, signAssertion, uuidv7 } from "@komisar/crypto";
@@ -359,6 +360,62 @@ describe("user-scoped self-service account management", () => {
     expect(allowed.status).toBe(200);
     expect(((await allowed.json()) as { remainingCredentials: number }).remainingCredentials).toBe(0);
     await h.db.close();
+  });
+
+  it("permits revoking the last passkey when a verified email OTP sign-in remains", async () => {
+    const h = await createTestHarness({ EMAIL_AUTH_ENABLED: true });
+    const registration = await registerPasskey(h);
+    const [user] = await listUsers(h.db);
+    expect(
+      await updateUserEmail(h.db, user!.id, "person@example.com", Date.now()),
+    ).toBe(true);
+
+    const allowed = await accountRequest(
+      h,
+      "DELETE",
+      `/v1/inline/account/credentials/${registration.credentialId}`,
+      await freshTokenFor(h, registration.credentialId),
+    );
+    expect(allowed.status).toBe(200);
+    expect(((await allowed.json()) as { remainingCredentials: number }).remainingCredentials).toBe(0);
+    expect(await listCredentialsForUser(h.db, user!.id)).toHaveLength(0);
+    await h.db.close();
+  });
+
+  it("keeps the last_credential guard when email auth is off or the email is unverified", async () => {
+    // EMAIL_AUTH_ENABLED=false: a verified email is not a sign-in method.
+    const disabled = await createTestHarness({ EMAIL_AUTH_ENABLED: false });
+    const regA = await registerPasskey(disabled);
+    const [userA] = await listUsers(disabled.db);
+    await updateUserEmail(disabled.db, userA!.id, "person@example.com", Date.now());
+    const blockedA = await accountRequest(
+      disabled,
+      "DELETE",
+      `/v1/inline/account/credentials/${regA.credentialId}`,
+      await freshTokenFor(disabled, regA.credentialId),
+    );
+    expect(blockedA.status).toBe(409);
+    expect(((await blockedA.json()) as { error: { code: string } }).error.code).toBe(
+      "last_credential",
+    );
+    await disabled.db.close();
+
+    // EMAIL_AUTH_ENABLED=true but the stored email was never verified.
+    const unverified = await createTestHarness({ EMAIL_AUTH_ENABLED: true });
+    const regB = await registerPasskey(unverified);
+    const [userB] = await listUsers(unverified.db);
+    await updateUserEmail(unverified.db, userB!.id, "person@example.com", null);
+    const blockedB = await accountRequest(
+      unverified,
+      "DELETE",
+      `/v1/inline/account/credentials/${regB.credentialId}`,
+      await freshTokenFor(unverified, regB.credentialId),
+    );
+    expect(blockedB.status).toBe(409);
+    expect(((await blockedB.json()) as { error: { code: string } }).error.code).toBe(
+      "last_credential",
+    );
+    await unverified.db.close();
   });
 
   it("rotates recovery codes atomically and invalidates the old set", async () => {
