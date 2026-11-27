@@ -5,7 +5,7 @@ import { buildApp } from "./app.js";
 import { ensureSigningKey } from "./lib/jwks.js";
 
 const env = loadEnv();
-const db = await createDb(env.DATABASE_URL, { postgresPoolMax: env.DB_POOL_MAX });
+const db = await createDb(env.DATABASE_URL, { postgresPoolMax: env.DB_POOL_MAX, postgresSchema: env.DB_SCHEMA });
 await ensureSigningKey(db, env.APP_SUB_PEPPER);
 await pruneExpired(db);
 

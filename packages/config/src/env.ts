@@ -81,7 +81,23 @@ export const envSchema = z
   .object({
     NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
     PORT: z.coerce.number().int().positive().default(3000),
-    TRUST_PROXY: envBoolean(false),
+    CLIENT_IP_HEADER: z.preprocess(
+      (value) => (typeof value === "string" && value.trim() === "" ? undefined : value),
+      z
+        .string()
+        .min(1)
+        .max(64)
+        .regex(/^[A-Za-z0-9-]+$/, "CLIENT_IP_HEADER must be a valid HTTP header name")
+        .optional(),
+    ),
+    // Legacy setting detection: TRUST_PROXY was removed in favor of CLIENT_IP_HEADER.
+    TRUST_PROXY: z.string().optional(),
+    DB_SCHEMA: z
+      .string()
+      .min(1)
+      .max(63)
+      .regex(/^[a-z_][a-z0-9_]*$/, "DB_SCHEMA must be a lowercase PostgreSQL identifier")
+      .default("public"),
     DATABASE_URL: z.string().min(1).default("./data/komisar.db"),
     DB_POOL_MAX: z.coerce.number().int().min(1).max(100).default(10),
 
@@ -112,6 +128,14 @@ export const envSchema = z
     LOG_LEVEL: z.enum(["debug", "info", "warn", "error"]).default("info"),
   })
   .superRefine((val, ctx) => {
+    if (val.TRUST_PROXY !== undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["TRUST_PROXY"],
+        message:
+          "TRUST_PROXY is no longer supported; set CLIENT_IP_HEADER to the single header your proxy overwrites (for example x-real-ip or cf-connecting-ip) — every other forwarded header is ignored",
+      });
+    }
     const postgresUrl = /^postgres(?:ql)?:\/\//i.test(val.DATABASE_URL);
     const otherUrlScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(val.DATABASE_URL);
     if (!postgresUrl && otherUrlScheme) {

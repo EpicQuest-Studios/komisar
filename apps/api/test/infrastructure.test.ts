@@ -298,7 +298,13 @@ describe("HTTP surface, documentation assets, metrics, and invariants", () => {
     expect(elementsText).toContain("komisar-login");
     expect(elementsText).toContain("invite-token");
 
-    const metrics = await h.app.request("http://test.local/metrics");
+    const noMetricsAuth = await h.app.request("http://test.local/metrics");
+    expect(noMetricsAuth.status).toBe(401);
+
+    const goodBasic = `Basic ${Buffer.from("default:dev-client-secret-change-me").toString("base64")}`;
+    const metrics = await h.app.request("http://test.local/metrics", {
+      headers: { authorization: goodBasic },
+    });
     expect(metrics.status).toBe(200);
     const text = await metrics.text();
     expect(text).toContain("komisar_users_total");
@@ -368,7 +374,7 @@ describe("HTTP surface, documentation assets, metrics, and invariants", () => {
     expect(await limiter.check("acct:user-lockout", 2, 60)).toBe(-1);
   });
 
-  it("ignores untrusted forwarded IP headers when TRUST_PROXY is false in production", () => {
+  it("trusts only the configured CLIENT_IP_HEADER and falls back to the socket peer", () => {
     const headers: Record<string, string> = {
       "cf-connecting-ip": "198.51.100.99",
       "x-real-ip": "203.0.113.5",
@@ -378,11 +384,18 @@ describe("HTTP surface, documentation assets, metrics, and invariants", () => {
       req: { header: (name: string) => headers[name.toLowerCase()] },
       env: { incoming: { socket: { remoteAddress: "10.0.0.12" } } },
     };
-    expect(
-      reqMeta(fakeCtx, { NODE_ENV: "production", TRUST_PROXY: false }).ip,
-    ).toBe("10.0.0.12");
-    expect(
-      reqMeta(fakeCtx, { NODE_ENV: "production", TRUST_PROXY: true }).ip,
-    ).toBe("203.0.113.5");
+    // No configured header: every client-supplied forwarded header is ignored.
+    expect(reqMeta(fakeCtx, {}).ip).toBe("10.0.0.12");
+    // cf-connecting-ip configured: only that header is read, not x-real-ip.
+    expect(reqMeta(fakeCtx, { CLIENT_IP_HEADER: "cf-connecting-ip" }).ip).toBe("198.51.100.99");
+    // x-real-ip configured: cf-connecting-ip is ignored even when present.
+    expect(reqMeta(fakeCtx, { CLIENT_IP_HEADER: "x-real-ip" }).ip).toBe("203.0.113.5");
+    // Configured header absent or invalid: fall back to the connection address.
+    expect(reqMeta(fakeCtx, { CLIENT_IP_HEADER: "true-client-ip" }).ip).toBe("10.0.0.12");
+    const spoofedListCtx = {
+      req: { header: (name: string) => (name === "x-real-ip" ? "1.2.3.4, 5.6.7.8" : undefined) },
+      env: { incoming: { socket: { remoteAddress: "10.0.0.12" } } },
+    };
+    expect(reqMeta(spoofedListCtx, { CLIENT_IP_HEADER: "x-real-ip" }).ip).toBe("10.0.0.12");
   });
 });

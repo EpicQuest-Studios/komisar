@@ -32,7 +32,8 @@ services:
     environment:
       NODE_ENV: development
       PORT: 3000
-      TRUST_PROXY: "true"
+      # nginx overwrites X-Real-IP with the real peer address
+      CLIENT_IP_HEADER: x-real-ip
       DATABASE_URL: postgres://komisar:komisar-dev-password@postgres:5432/komisar
       DB_POOL_MAX: 5
       RP_ID: localhost

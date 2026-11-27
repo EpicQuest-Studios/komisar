@@ -13,7 +13,12 @@ data:
   PORT: "3000"
   # The port-forward quickstart reaches the service directly. Set this to true
   # only when a trusted reverse proxy/ingress overwrites forwarded client headers.
-  TRUST_PROXY: "false"
+  # Single header your ingress/controller overwrites with the client IP —
+  # the only header ever trusted for rate limiting and audit. Leave unset for
+  # direct connections. Examples: x-real-ip (ingress-nginx), cf-connecting-ip.
+  # CLIENT_IP_HEADER: x-real-ip
+  # Required PostgreSQL current_schema() at bootstrap (schema-check, postgres only).
+  # DB_SCHEMA: public
   DB_POOL_MAX: "5"
   RP_ID: localhost
   RP_ID_MODE: origin

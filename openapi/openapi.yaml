@@ -1092,8 +1092,12 @@ paths:
     get:
       tags: [operations]
       summary: Prometheus text metrics
+      description: requires relying-party client credentials, same as /v1/stats
+      security: [{ basicAuth: [] }]
       responses:
         '200': { description: Prometheus text format }
+        '401': { $ref: '#/components/responses/InvalidClient' }
+        '429': { $ref: '#/components/responses/RateLimited' }
 components:
   parameters:
     LimitQuery:

@@ -28,6 +28,7 @@ export type Tx = Db;
 
 export interface CreateDbOptions {
   postgresPoolMax?: number;
+  postgresSchema?: string;
 }
 
 export const POSTGRES_ADVISORY_LOCKS = {
@@ -328,7 +329,7 @@ function ensureSqliteCredentialColumns(connection: DatabaseSync): void {
   connection.exec("CREATE UNIQUE INDEX IF NOT EXISTS users_pairwise_sub_idx ON users (pairwise_sub)");
 }
 
-async function bootstrapPostgresSchema(sql: postgres.Sql): Promise<void> {
+async function bootstrapPostgresSchema(sql: postgres.Sql, expectedSchema: string): Promise<void> {
   const reserved = await sql.reserve();
   let locked = false;
   let primaryError: unknown;
@@ -337,6 +338,17 @@ async function bootstrapPostgresSchema(sql: postgres.Sql): Promise<void> {
       POSTGRES_ADVISORY_LOCKS.schemaBootstrap,
     ]);
     locked = true;
+    // Refuse to create anything unless tables would land in the schema the
+    // operator configured: CREATE statements resolve into the first schema on
+    // the user's search_path, so a misconfigured user could otherwise create
+    // (or worse, silently reuse) tables in a shared schema such as public.
+    const schemaRows = await reserved.unsafe("SELECT current_schema() AS name");
+    const actualSchema = (schemaRows[0] as { name?: string } | undefined)?.name;
+    if (actualSchema !== expectedSchema) {
+      throw new Error(
+        `PostgreSQL schema mismatch: current_schema() is '${actualSchema ?? "unknown"}' but the configured schema is '${expectedSchema}'. Fix the database user's search_path or the DB_SCHEMA setting before starting.`,
+      );
+    }
     for (const statement of splitSqlStatements(POSTGRES_SCHEMA_DDL)) {
       await reserved.unsafe(statement);
     }
@@ -405,7 +417,7 @@ async function createPostgresDb(
   };
 
   try {
-    await bootstrapPostgresSchema(sql);
+    await bootstrapPostgresSchema(sql, opts.postgresSchema ?? "public");
   } catch (error) {
     await sql.end({ timeout: 5 }).catch(() => {});
     throw error;

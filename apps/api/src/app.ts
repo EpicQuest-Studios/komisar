@@ -456,8 +456,7 @@ export function buildApp(
   );
 
   app.get("/metrics", async (c) => {
-    const authHeader = c.req.header("authorization");
-    if (authHeader && !(await authenticateRpClient(c, runtimeDeps)).authorized) {
+    if (!(await authenticateRpClient(c, runtimeDeps)).authorized) {
       return c.json(
         { error: { code: "invalid_client", message: "unknown client credentials" } },
         401,

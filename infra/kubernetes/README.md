@@ -69,7 +69,7 @@ Deleting the namespace also deletes the example PostgreSQL persistent volume cla
 ## Configuration notes
 
 - `api-configmap.yaml` uses `API_ORIGIN=http://localhost:3000` and localhost `ALLOWED_ORIGINS` because the quickstart uses port-forwarding. When exposing the API through ingress, update these values to the public API and relying-party origins.
-- `TRUST_PROXY=false` matches the direct port-forward quickstart. Set it to `true` only when your ingress/reverse proxy overwrites `X-Real-IP` and `X-Forwarded-For`; otherwise clients can spoof those headers.
+- `CLIENT_IP_HEADER` is unset by default, which matches the direct port-forward quickstart: only the connection peer address is trusted. Set it to the single header your ingress/controller overwrites (for example `x-real-ip` for ingress-nginx or `cf-connecting-ip` behind Cloudflare); every other client-supplied forwarded header is always ignored.
 - `ingress.yaml` is an editable template only; ingress classes and DNS are cluster-specific, so `kustomization.yaml` deliberately does not reference it.
 - The committed secret manifests use the same public development values as the Docker Compose examples. `NODE_ENV=production` rejects them. Use your cluster's secret-management mechanism for real credentials.
 - `APP_SUB_PEPPER` encrypts private JWKS material and derives pairwise subjects. Rotating it without a migration plan makes existing private keys unreadable and changes user subjects.

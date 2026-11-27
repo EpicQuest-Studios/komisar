@@ -341,6 +341,21 @@ const TEST_POSTGRES_URL = process.env.TEST_POSTGRES_URL;
 const describePostgres = TEST_POSTGRES_URL ? describe : describe.skip;
 
 describePostgres("PostgreSQL integration (TEST_POSTGRES_URL)", () => {
+  it("refuses to bootstrap when current_schema does not match the configured schema", async () => {
+    const url = TEST_POSTGRES_URL!;
+    // The test database user defaults to public, so expecting a different
+    // schema must fail before any DDL runs; expecting public must succeed.
+    await expect(
+      createDb(url, { postgresPoolMax: 1, postgresSchema: "definitely_not_public" }),
+    ).rejects.toThrow(/schema mismatch/i);
+    const db = await createDb(url, { postgresPoolMax: 1, postgresSchema: "public" });
+    try {
+      expect(await ping(db)).toBe(true);
+    } finally {
+      await db.close();
+    }
+  });
+
   it("bootstraps DDL, transactions, JWKS convergence, shared rate limits, and janitor cleanup", async () => {
     const url = TEST_POSTGRES_URL!;
     const db = await createDb(url, { postgresPoolMax: 3 });

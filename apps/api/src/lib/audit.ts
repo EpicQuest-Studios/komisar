@@ -19,19 +19,19 @@ export function reqMeta(
     req: { header: (name: string) => string | undefined };
     env?: unknown;
   },
-  env?: Pick<Env, "TRUST_PROXY" | "NODE_ENV"> | undefined,
+  env?: Pick<Env, "CLIENT_IP_HEADER"> | undefined,
 ): AuditMeta {
-  const trustForwarded = env ? env.TRUST_PROXY || env.NODE_ENV === "test" : true;
-  const forwardedIp = trustForwarded
-    ? sanitizeIp(c.req.header("x-real-ip")) ??
-      sanitizeIp(c.req.header("x-forwarded-for")?.split(",")[0]) ??
-      sanitizeIp(c.req.header("cf-connecting-ip"))
-    : null;
   const socketIp = sanitizeIp(
     (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket
       ?.remoteAddress,
   );
-  const ip = forwardedIp ?? socketIp ?? null;
+  // Exactly one operator-configured header is ever trusted: the one the edge
+  // proxy is expected to overwrite (for example cf-connecting-ip). Every other
+  // client-supplied forwarded header is ignored, so spoofing x-real-ip or
+  // x-forwarded-for cannot influence rate limiting or audit entries.
+  const configuredHeader = env?.CLIENT_IP_HEADER;
+  const headerIp = configuredHeader ? sanitizeIp(c.req.header(configuredHeader)) : null;
+  const ip = headerIp ?? socketIp ?? null;
   const ua = c.req.header("user-agent") ?? null;
   return { ip, ua };
 }

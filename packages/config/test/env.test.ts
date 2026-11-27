@@ -15,7 +15,8 @@ describe("authentication foundation environment configuration", () => {
     const env = envSchema.parse(base);
     expect(env.PASSWORD_AUTH_ENABLED).toBe(false);
     expect(env.EMAIL_AUTH_ENABLED).toBe(false);
-    expect(env.TRUST_PROXY).toBe(false);
+    expect(env.CLIENT_IP_HEADER).toBeUndefined();
+    expect(env.DB_SCHEMA).toBe("public");
     expect(env.PASSWORD_MIN_LENGTH).toBe(12);
     expect(env.EMAIL_VERIFICATION_TTL_SECONDS).toBe(900);
   });
@@ -103,5 +104,30 @@ describe("authentication foundation environment configuration", () => {
     expect(powProtectsGroup(env, "recovery")).toBe(false);
     expect(powProtectsGroup(env, "password")).toBe(false);
     expect(powProtectsGroup(envSchema.parse(base), "login")).toBe(false);
+  });
+it("accepts a valid CLIENT_IP_HEADER and treats empty as unset", () => {
+    expect(envSchema.parse({ ...base, CLIENT_IP_HEADER: "cf-connecting-ip" }).CLIENT_IP_HEADER).toBe("cf-connecting-ip");
+    expect(envSchema.parse({ ...base, CLIENT_IP_HEADER: "x-real-ip" }).CLIENT_IP_HEADER).toBe("x-real-ip");
+    expect(envSchema.parse({ ...base, CLIENT_IP_HEADER: "" }).CLIENT_IP_HEADER).toBeUndefined();
+    expect(envSchema.safeParse({ ...base, CLIENT_IP_HEADER: "x weird header" }).success).toBe(false);
+    expect(envSchema.safeParse({ ...base, CLIENT_IP_HEADER: `x-${"a".repeat(64)}` }).success).toBe(false);
+  });
+
+  it("rejects the removed TRUST_PROXY setting with a migration hint", () => {
+    const parsed = envSchema.safeParse({ ...base, TRUST_PROXY: "true" });
+    expect(parsed.success).toBe(false);
+    if (!parsed.success) {
+      const issue = parsed.error.issues.find((i) => i.path.join(".") === "TRUST_PROXY");
+      expect(issue?.message).toContain("CLIENT_IP_HEADER");
+    }
+  });
+
+  it("validates DB_SCHEMA as a lowercase PostgreSQL identifier", () => {
+    expect(envSchema.parse({ ...base, DB_SCHEMA: "komisar" }).DB_SCHEMA).toBe("komisar");
+    expect(envSchema.parse({ ...base, DB_SCHEMA: "app_schema_2" }).DB_SCHEMA).toBe("app_schema_2");
+    expect(envSchema.safeParse({ ...base, DB_SCHEMA: "Public" }).success).toBe(false);
+    expect(envSchema.safeParse({ ...base, DB_SCHEMA: "2bad" }).success).toBe(false);
+    expect(envSchema.safeParse({ ...base, DB_SCHEMA: "has-dash" }).success).toBe(false);
+    expect(envSchema.safeParse({ ...base, DB_SCHEMA: "x".repeat(64) }).success).toBe(false);
   });
 });

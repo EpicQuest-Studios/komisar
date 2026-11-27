@@ -21,6 +21,7 @@ export async function createTestHarness(
     CLIENT_ID: "default",
     CLIENT_SECRET: "dev-client-secret-change-me",
     APP_SUB_PEPPER: "dev-only-change-me-32-bytes-minimum!!",
+    CLIENT_IP_HEADER: "x-real-ip",
     ...overrides,
   });
   const db = await createDb(env.DATABASE_URL);

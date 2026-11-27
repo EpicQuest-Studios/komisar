@@ -348,9 +348,10 @@ See [.env.example](.env.example). Important values:
 | --- | --- | --- |
 | `NODE_ENV` | `development` | Node environment; `production` rejects development secrets |
 | `PORT` | `3000` | API listen port |
-| `TRUST_PROXY` | `false` | trust `X-Real-IP` / `X-Forwarded-For` from a reverse proxy for rate limiting and audit logs |
+| `CLIENT_IP_HEADER` | unset | single header your proxy overwrites (e.g. `x-real-ip`, `cf-connecting-ip`) trusted for rate-limit/audit client IPs; all other forwarded headers are ignored and unset means direct connections only |
 | `DATABASE_URL` | `./data/komisar.db` | SQLite path, `file:` URI, `:memory:`, or `postgres://` / `postgresql://` URL |
 | `DB_POOL_MAX` | `10` | PostgreSQL pool size per pod (1-100; unused for SQLite) |
+| `DB_SCHEMA` | `public` | required PostgreSQL `current_schema()` at bootstrap; startup refuses when the database user's search_path resolves elsewhere |
 | `RP_ID` | `localhost` | configured-mode WebAuthn relying-party ID / parent domain |
 | `RP_ID_MODE` | `origin` | `origin` derives rpId from `redirect_uri`; `configured` validates against `RP_ID` |
 | `RP_NAME` | `Komisar` | relying-party display name in WebAuthn registration options |
