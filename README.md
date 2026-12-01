@@ -72,7 +72,7 @@ The default Compose file is intentionally single-node and zero-config. To exerci
 docker compose -f infra/docker/docker-compose.multipod.yml up --build
 ```
 
-The ingress is at <http://localhost:9080>. Both replicas use the same `DATABASE_URL`, converge on one active JWKS signing key, share fixed-window rate-limit counters, and use PostgreSQL advisory locks so schema bootstrap and janitor cleanup are safe during simultaneous pod starts. This example uses development credentials and is not a production secret model.
+The ingress is at <http://localhost:9080>. Both replicas use the same `DATABASE_URL`, converge on one active JWKS signing key, share fixed-window rate-limit counters, and use PostgreSQL advisory locks so schema convergence and janitor cleanup are safe during simultaneous pod starts. This example uses development credentials and is not a production secret model.
 
 ## Kubernetes example
 
@@ -400,7 +400,7 @@ See [.env.example](.env.example). Important values:
 | `CLIENT_IP_HEADER` | unset | single header your proxy overwrites (e.g. `x-real-ip`, `cf-connecting-ip`) trusted for rate-limit/audit client IPs; all other forwarded headers are ignored and unset means direct connections only |
 | `DATABASE_URL` | `./data/komisar.db` | SQLite path, `file:` URI, `:memory:`, or `postgres://` / `postgresql://` URL |
 | `DB_POOL_MAX` | `10` | PostgreSQL pool size per pod (1-100; unused for SQLite) |
-| `DB_SCHEMA` | `public` | required PostgreSQL `current_schema()` at bootstrap; startup refuses when the database user's search_path resolves elsewhere |
+| `DB_SCHEMA` | `public` | required PostgreSQL `current_schema()` at bootstrap; startup refuses when the database user's search_path resolves elsewhere. The role also needs `CREATE ON DATABASE` for the reconciler's scratch schema |
 | `RP_ID` | `localhost` | configured-mode WebAuthn relying-party ID / parent domain |
 | `RP_ID_MODE` | `origin` | `origin` derives rpId from `redirect_uri`; `configured` validates against `RP_ID` |
 | `RP_NAME` | `Komisar` | relying-party display name in WebAuthn registration options |
@@ -427,6 +427,8 @@ See [.env.example](.env.example). Important values:
 | `EVENT_WEBHOOK_SECRET` | unset | HMAC-SHA256 secret for the `X-Komisar-Signature` header (`t=<unix>,v1=<hex>` over `"<t>.<raw body>"`); 16+ chars, 24+ in production |
 | `KOMISAR_OTEL` | `disabled` | `enabled` exports metrics over OTLP/HTTP via standard `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_SERVICE_NAME` / `OTEL_RESOURCE_ATTRIBUTES` |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error` |
+
+Schema bootstrap converges declaratively on both backends: SQLite reconciles its `main` namespace to `SQLITE_SCHEMA_DDL` (`packages/db/schema.sql`) via `@epicquest-studios/schema-reconciler-sqlite`, and PostgreSQL reconciles the `DB_SCHEMA` namespace to `POSTGRES_SCHEMA_DDL` via `@epicquest-studios/schema-reconciler-postgresql`. In both cases the desired script replays in a temporary scratch namespace, the catalog diff applies additively under the reconciler's namespace lock (a `BEGIN IMMEDIATE` transaction on SQLite, an advisory lock on PostgreSQL), and destructive or unsupported changes fail startup rather than dropping data.
 
 The JWKS ES256 keypair is generated automatically on first boot. The private JWK is envelope-encrypted at rest with a key derived from `JWKS_ENCRYPTION_KEY`; public keys are served from `/.well-known/jwks.json`. Changing `JWKS_ENCRYPTION_KEY` makes the stored key undecryptable — rotating it means deleting the `jwks_keys` row and restarting so a fresh keypair is generated under the new secret (the `kid` changes and unexpired `id_token`s become unverifiable). See [docs/secret-rotation.md](docs/secret-rotation.md) for the full procedure plus `OPERATOR_TOKEN`/`CLIENT_SECRET` rotation and the `APP_SUB_PEPPER` migration runbook.
 

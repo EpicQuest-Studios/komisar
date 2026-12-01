@@ -24,5 +24,8 @@ minimumReleaseAgeExclude:
   - "@oxlint/binding-win32-x64-msvc@1.94.0"
   - hono@4.13.19
   - oxlint@1.94.0
+  - "@epicquest-studios/schema-reconciler-core@0.11.0"
+  - "@epicquest-studios/schema-reconciler-postgresql@0.11.0"
+  - "@epicquest-studios/schema-reconciler-sqlite@0.11.0"
 allowBuilds:
   esbuild: true

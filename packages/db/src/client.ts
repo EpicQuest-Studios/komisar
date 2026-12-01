@@ -4,7 +4,12 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { DatabaseSync } from "node:sqlite";
 import type { SQLInputValue } from "node:sqlite";
 import postgres from "postgres";
+import { DesiredState, SchemaReconciler } from "@epicquest-studios/schema-reconciler-core";
+import { PostgreSqlDialect } from "@epicquest-studios/schema-reconciler-postgresql";
+import { anchorSqliteScript, SqliteDialect } from "@epicquest-studios/schema-reconciler-sqlite";
 import { POSTGRES_SCHEMA_DDL, SQLITE_SCHEMA_DDL } from "./ddl.js";
+import { PostgresJsDataSource } from "./reconciler-pgjs.js";
+import { NonClosingSqliteDataSource } from "./reconciler-sqlite.js";
 
 export type DatabaseDialect = "sqlite" | "postgres";
 export type SqlValue = SQLInputValue;
@@ -32,7 +37,6 @@ export interface CreateDbOptions {
 }
 
 export const POSTGRES_ADVISORY_LOCKS = {
-  schemaBootstrap: 1_946_430_001,
   jwksBootstrap: 1_946_430_002,
   janitor: 1_946_430_003,
 } as const;
@@ -265,17 +269,50 @@ function createPostgresFacade(
   } as Db & Pick<PostgresDbState, "sql" | "txContext">;
 }
 
-function createSqliteDb(databaseUrl: string): Db {
+async function bootstrapSqliteSchema(connection: DatabaseSync): Promise<void> {
+  // Same reconciler flow as the PostgreSQL path, bound to the "main"
+  // namespace on the shared DatabaseSync: the desired script replays in an
+  // ATTACHed in-memory scratch namespace, the catalog diff applies
+  // additively under the dialect's BEGIN IMMEDIATE lock, and destructive or
+  // unsupported changes fail startup rather than dropping data.
+  await SchemaReconciler.builder()
+    .dataSource(new NonClosingSqliteDataSource(connection))
+    .namespace("main")
+    .desiredState(DesiredState.ofScript(sqliteDesiredScript()))
+    .dialect(new SqliteDialect())
+    .build()
+    .reconcile();
+}
+
+const SQLITE_ANCHOR_SENTINEL = "__komisar_anchor__";
+
+function sqliteDesiredScript(): string {
+  // SQLite has no session-default schema, so the engine requires the desired
+  // script to carry ${namespace} object names — while schema.sql keeps plain
+  // unqualified names for direct sqlite3 use. Anchor every created object
+  // name through the dialect's own tokenizer under a sentinel schema, then
+  // rewrite the sentinel to the unquoted ${namespace} placeholder; the
+  // engine's substitution produces exactly the anchored script.
+  return anchorSqliteScript(SQLITE_SCHEMA_DDL, SQLITE_ANCHOR_SENTINEL)
+    .replaceAll(`"${SQLITE_ANCHOR_SENTINEL}".`, "${namespace}.");
+}
+
+async function createSqliteDb(databaseUrl: string): Promise<Db> {
   const { sqlitePath, inMemory } = resolveSqlitePath(databaseUrl);
   const connection = new DatabaseSync(sqlitePath, {
     timeout: 5000,
     enableForeignKeyConstraints: true,
   });
 
-  connection.exec("PRAGMA journal_mode = WAL;");
-  connection.exec("PRAGMA foreign_keys = ON;");
-  connection.exec("PRAGMA busy_timeout = 5000;");
-  connection.exec(SQLITE_SCHEMA_DDL);
+  try {
+    connection.exec("PRAGMA journal_mode = WAL;");
+    connection.exec("PRAGMA foreign_keys = ON;");
+    connection.exec("PRAGMA busy_timeout = 5000;");
+    await bootstrapSqliteSchema(connection);
+  } catch (error) {
+    connection.close();
+    throw error;
+  }
 
   const db: SqliteDbState = {
     dialect: "sqlite",
@@ -305,43 +342,30 @@ function createSqliteDb(databaseUrl: string): Db {
 }
 
 async function bootstrapPostgresSchema(sql: postgres.Sql, expectedSchema: string): Promise<void> {
-  const reserved = await sql.reserve();
-  let locked = false;
-  let primaryError: unknown;
-  try {
-    await reserved.unsafe("SELECT pg_advisory_lock(CAST($1 AS bigint))", [
-      POSTGRES_ADVISORY_LOCKS.schemaBootstrap,
-    ]);
-    locked = true;
-    // Refuse to create anything unless tables would land in the schema the
-    // operator configured: CREATE statements resolve into the first schema on
-    // the user's search_path, so a misconfigured user could otherwise create
-    // (or worse, silently reuse) tables in a shared schema such as public.
-    const schemaRows = await reserved.unsafe("SELECT current_schema() AS name");
-    const actualSchema = (schemaRows[0] as { name?: string } | undefined)?.name;
-    if (actualSchema !== expectedSchema) {
-      throw new Error(
-        `PostgreSQL schema mismatch: current_schema() is '${actualSchema ?? "unknown"}' but the configured schema is '${expectedSchema}'. Fix the database user's search_path or the DB_SCHEMA setting before starting.`,
-      );
-    }
-    for (const statement of splitSqlStatements(POSTGRES_SCHEMA_DDL)) {
-      await reserved.unsafe(statement);
-    }
-  } catch (error) {
-    primaryError = error;
-  } finally {
-    if (locked) {
-      try {
-        await reserved.unsafe("SELECT pg_advisory_unlock(CAST($1 AS bigint))", [
-          POSTGRES_ADVISORY_LOCKS.schemaBootstrap,
-        ]);
-      } catch (unlockError) {
-        primaryError ??= unlockError;
-      }
-    }
-    reserved.release();
+  // Refuse to create anything unless tables would land in the schema the
+  // operator configured: CREATE statements resolve into the first schema on
+  // the user's search_path, so a misconfigured user could otherwise create
+  // (or worse, silently reuse) tables in a shared schema such as public.
+  const schemaRows = await sql.unsafe("SELECT current_schema() AS name");
+  const actualSchema = (schemaRows[0] as { name?: string } | undefined)?.name;
+  if (actualSchema !== expectedSchema) {
+    throw new Error(
+      `PostgreSQL schema mismatch: current_schema() is '${actualSchema ?? "unknown"}' but the configured schema is '${expectedSchema}'. Fix the database user's search_path or the DB_SCHEMA setting before starting.`,
+    );
   }
-  if (primaryError) throw primaryError;
+  // The reconciler converges the live namespace to POSTGRES_SCHEMA_DDL: it
+  // replays the unqualified script in a scratch schema, diffs the catalogs,
+  // and applies the dependency-ordered plan under the default policy —
+  // additive and rebuild changes apply, destructive and unsupported ones
+  // fail the run rather than dropping data. Its namespace lock replaces the
+  // previous bootstrap advisory lock, so concurrent pod starts stay safe.
+  await SchemaReconciler.builder()
+    .dataSource(new PostgresJsDataSource(sql))
+    .namespace(expectedSchema)
+    .desiredState(DesiredState.ofScript(POSTGRES_SCHEMA_DDL))
+    .dialect(new PostgreSqlDialect())
+    .build()
+    .reconcile();
 }
 
 async function createPostgresDb(
