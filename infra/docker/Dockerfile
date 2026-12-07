@@ -21,6 +21,10 @@ RUN addgroup -g 10001 -S komisar \
   && mkdir -p /data \
   && chown -R 10001:10001 /data
 COPY --from=build --chown=10001:10001 /prod/api /app/api
+# The schema reconciler loads its PostgreSQL catalog queries through
+# import.meta.url-relative paths, which break once bundled into
+# dist/index.mjs; the bundle looks for them at /app/api/sql/postgresql.
+COPY --from=build --chown=10001:10001 /prod/api/node_modules/.pnpm/@epicquest-studios+schema-reconciler-postgresql@*/node_modules/@epicquest-studios/schema-reconciler-postgresql/dist/sql /app/api/sql
 COPY --from=build --chown=10001:10001 /repo/openapi/openapi.yaml /app/openapi/openapi.yaml
 COPY --from=build --chown=10001:10001 /repo/sdks/web/dist/komisar.mjs /app/elements.js
 USER 10001:10001
