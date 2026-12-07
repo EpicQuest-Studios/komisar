@@ -360,7 +360,7 @@ packages:
     engines: {node: '>=22.18'}
 
   '@epicquest-studios/schema-reconciler-sqlite@0.11.0':
-    resolution: {integrity: sha512-bbL3U+MTCl6v8FMntmCsG3F3a3YOPsKfJO7z22AeC0TzV2+M9uCXYI54GL579oWvOVvTzkXcolgPKTvKX0iZOw==, tarball: https://epicquest-studios.github.io/schema-reconciler/npm/tarballs/schema-reconciler-sqlite-0.11.0.tgz}
+    resolution: {integrity: sha512-uz93zslIIcqnYPNOS2L7jJERHhY738/ovHttoacgvjz98PT5Yh7eKlgIVL31CxCZuT2y3AT+UzxpUqqk6kQpGQ==, tarball: https://epicquest-studios.github.io/schema-reconciler/npm/tarballs/schema-reconciler-sqlite-0.11.0.tgz}
     engines: {node: '>=22.18'}
 
   '@esbuild/aix-ppc64@0.28.2':
